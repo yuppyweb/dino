@@ -1,7 +1,7 @@
 # 🦕 Dino
 
 [![Go Version](https://img.shields.io/github/go-mod/go-version/yuppyweb/dino)](https://github.com/yuppyweb/dino)
-[![License: MIT](https://img.shields.io/badge/License-MIT-violet.svg)](https://opensource.org/licenses/MIT)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
 **Dino** is a small dependency injection container for Go. Register ready values with `Provide`, lazy constructors with `Factory`, and fill a struct or call a function with `Satisfy`.
 
