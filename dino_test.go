@@ -2,1826 +2,1386 @@ package dino_test
 
 import (
 	"errors"
-	"fmt"
 	"reflect"
-	"strings"
 	"sync"
 	"testing"
 
 	"github.com/yuppyweb/dino"
 )
 
-//go:generate go tool cp ./dino_mock.tmpl ./dino_mock.go
+var errRegisterFailed = errors.New("register failed")
 
-func TestDino_WithDefaulRegistry(t *testing.T) {
-	t.Parallel()
+type stubRegistry struct {
+	mu          sync.Mutex
+	data        map[any]any
+	registerErr error
+	findValue   any
+	findOK      bool
+	forceFind   bool
+}
 
-	di := dino.New()
-	registry := di.MockRegistry()
-
-	if _, ok := registry.(*dino.SyncMapRegistry); !ok {
-		t.Fatalf("expected default registry to be of type SyncMapRegistry")
+func newStubRegistry() *stubRegistry {
+	return &stubRegistry{
+		data: make(map[any]any),
 	}
 }
 
-func TestDino_WithCustomRegistry(t *testing.T) {
-	t.Parallel()
+func (s *stubRegistry) Register(key, val any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	di := dino.New()
-	di.WithRegistry(NewMockRegistry())
-	registry := di.MockRegistry()
+	if s.registerErr != nil {
+		return s.registerErr
+	}
 
-	if _, ok := registry.(*MockRegistry); !ok {
-		t.Fatalf("expected custom registry to be of type MockRegistry")
+	if _, ok := s.data[key]; ok {
+		return dino.ErrRegistryKeyExists
+	}
+
+	s.data[key] = val
+
+	return nil
+}
+
+func (s *stubRegistry) Find(key any) (any, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.forceFind {
+		return s.findValue, s.findOK
+	}
+
+	val, ok := s.data[key]
+
+	return val, ok
+}
+
+func newDI(t *testing.T) dino.DI {
+	t.Helper()
+
+	di, err := dino.New()
+	if err != nil {
+		t.Fatalf("failed to create container: %v", err)
+	}
+
+	return di
+}
+
+func newDIWithRegistries(t *testing.T, providers, factories dino.Registry) dino.DI {
+	t.Helper()
+
+	opts := make([]dino.Option, 0, 2)
+	if providers != nil {
+		opts = append(opts, dino.WithProvidersRegistry(providers))
+	}
+
+	if factories != nil {
+		opts = append(opts, dino.WithFactoriesRegistry(factories))
+	}
+
+	di, err := dino.New(opts...)
+	if err != nil {
+		t.Fatalf("failed to create container: %v", err)
+	}
+
+	return di
+}
+
+func assertErrorIs(t *testing.T, got, want error) {
+	t.Helper()
+
+	if !errors.Is(got, want) {
+		t.Errorf("unexpected error:\nGot:  %v\nWant: %v", got, want)
 	}
 }
 
-func TestDino_FactoryNilFunction(t *testing.T) {
+// TestProvide_NilValue tests that Provide rejects nil and typed nil values.
+func TestProvide_NilValue(t *testing.T) {
 	t.Parallel()
 
-	di := dino.New()
-
-	err := di.Factory(nil)
-	if !errors.Is(err, dino.ErrInvalidInputValue) {
-		t.Fatalf("expected ErrInvalidInputValue, got %v", err)
+	testCases := []struct {
+		name string
+		val  any
+	}{
+		{name: "nil value", val: nil},
+		{name: "typed nil pointer", val: (*optionService)(nil)},
 	}
 
-	if !strings.Contains(err.Error(), "factory function cannot be nil") {
-		t.Fatalf(
-			"expected error message to contain 'factory function cannot be nil', got %s",
-			err.Error(),
-		)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := newDI(t).Provide(tc.val)
+			assertErrorIs(t, err, dino.ErrProvideValueNil)
+		})
 	}
 }
 
-func TestDino_FactoryNotFunction(t *testing.T) {
+// TestProvide_AndSatisfy tests that a provided value is injected into a struct.
+func TestProvide_AndSatisfy(t *testing.T) {
 	t.Parallel()
 
-	di := dino.New()
-
-	err := di.Factory(42)
-	if !errors.Is(err, dino.ErrInvalidInputValue) {
-		t.Fatalf("expected ErrInvalidInputValue, got %v", err)
+	type service struct {
+		Name string
 	}
 
-	if !strings.Contains(err.Error(), "factory expected a function") {
-		t.Fatalf(
-			"expected error message to contain 'factory expected a function', got %s",
-			err.Error(),
-		)
+	di := newDI(t)
+	svc := &service{Name: "provided"}
+
+	if err := di.Provide(svc); err != nil {
+		t.Fatalf("failed to provide service: %v", err)
+	}
+
+	target := struct {
+		Svc *service
+	}{}
+
+	if err := di.Satisfy(&target); err != nil {
+		t.Fatalf("failed to satisfy target: %v", err)
+	}
+
+	if target.Svc != svc {
+		t.Errorf("unexpected injected service:\nGot:  %v\nWant: %v", target.Svc, svc)
 	}
 }
 
-func TestDino_FactorySingleOutputWithoutTags(t *testing.T) {
+// TestProvide_ExactTypeDoesNotFillInterface tests that Provide of a concrete
+// type does not fill a field of an interface type.
+func TestProvide_ExactTypeDoesNotFillInterface(t *testing.T) {
 	t.Parallel()
 
-	type SimpleService struct {
-		Value string
+	type logger interface {
+		Info()
 	}
 
-	service := &SimpleService{
-		Value: "test",
+	type consoleLogger struct{}
+
+	di := newDI(t)
+	if err := di.Provide(consoleLogger{}); err != nil {
+		t.Fatalf("failed to provide logger: %v", err)
 	}
 
-	di := dino.New()
+	target := struct {
+		Log logger
+	}{}
 
-	factory := func() *SimpleService {
-		return service
+	err := di.Satisfy(&target)
+	assertErrorIs(t, err, dino.ErrFactoryNotFound)
+}
+
+// TestProvide_Duplicate tests that Provide rejects a type that is already registered.
+func TestProvide_Duplicate(t *testing.T) {
+	t.Parallel()
+
+	type service struct{}
+
+	di := newDI(t)
+	if err := di.Provide(&service{}); err != nil {
+		t.Fatalf("failed to provide service: %v", err)
+	}
+
+	err := di.Provide(&service{})
+	assertErrorIs(t, err, dino.ErrRegistryKeyExists)
+}
+
+// TestProvide_ConflictsWithFactory tests that Provide rejects a type already
+// registered by a factory.
+func TestProvide_ConflictsWithFactory(t *testing.T) {
+	t.Parallel()
+
+	type service struct{}
+
+	di := newDI(t)
+	if err := di.Factory(func() *service { return &service{} }); err != nil {
+		t.Fatalf("failed to register factory: %v", err)
+	}
+
+	err := di.Provide(&service{})
+	assertErrorIs(t, err, dino.ErrRegistryKeyExists)
+}
+
+// TestProvide_MultipleTags tests that Provide registers the same value under
+// several tags.
+func TestProvide_MultipleTags(t *testing.T) {
+	t.Parallel()
+
+	type service struct {
+		Name string
+	}
+
+	di := newDI(t)
+	svc := &service{Name: "tagged"}
+
+	if err := di.Provide(svc, "alpha", "beta"); err != nil {
+		t.Fatalf("failed to provide tagged service: %v", err)
+	}
+
+	target := struct {
+		Alpha *service `inject:"alpha"`
+		Beta  *service `inject:"beta"`
+	}{}
+
+	if err := di.Satisfy(&target); err != nil {
+		t.Fatalf("failed to satisfy tagged target: %v", err)
+	}
+
+	if target.Alpha != svc || target.Beta != svc {
+		t.Errorf("unexpected tagged services:\nGot:  %#v\nWant: %v", target, svc)
+	}
+}
+
+// TestProvide_WhitespaceTagIsDistinct tests that a tag with surrounding
+// spaces is a different key from the trimmed tag.
+func TestProvide_WhitespaceTagIsDistinct(t *testing.T) {
+	t.Parallel()
+
+	type service struct {
+		Name string
+	}
+
+	di := newDI(t)
+	if err := di.Provide(&service{Name: "spaced"}, " primary"); err != nil {
+		t.Fatalf("failed to provide tagged service: %v", err)
+	}
+
+	target := struct {
+		Svc *service `inject:"primary"`
+	}{}
+
+	err := di.Satisfy(&target)
+	assertErrorIs(t, err, dino.ErrFactoryNotFound)
+}
+
+// TestProvide_SkipTag tests that Provide rejects the reserved skip tag.
+func TestProvide_SkipTag(t *testing.T) {
+	t.Parallel()
+
+	err := newDI(t).Provide(&optionService{}, "-")
+	assertErrorIs(t, err, dino.ErrInjectSkipTag)
+}
+
+// TestProvide_DuplicateTag tests that Provide rejects repeated tags.
+func TestProvide_DuplicateTag(t *testing.T) {
+	t.Parallel()
+
+	err := newDI(t).Provide(&optionService{}, "same", "same")
+	assertErrorIs(t, err, dino.ErrDuplicateTag)
+}
+
+// TestProvide_RegisterError tests that Provide returns a registry Register error.
+func TestProvide_RegisterError(t *testing.T) {
+	t.Parallel()
+
+	providers := newStubRegistry()
+	providers.registerErr = errRegisterFailed
+
+	err := newDIWithRegistries(t, providers, nil).Provide(&optionService{})
+	assertErrorIs(t, err, errRegisterFailed)
+}
+
+// TestFactory_InvalidInput tests that Factory rejects invalid factory values.
+func TestFactory_InvalidInput(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name string
+		fn   any
+		want error
+	}{
+		{name: "nil factory", fn: nil, want: dino.ErrFactoryValueNil},
+		{name: "not function", fn: 42, want: dino.ErrFactoryNotFunction},
+		{
+			name: "only error",
+			fn:   func() error { return nil },
+			want: dino.ErrFactoryOutputNotFound,
+		},
+		{
+			name: "equal output types",
+			fn:   func() (int, int) { return 1, 2 },
+			want: dino.ErrEqualTypes,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := newDI(t).Factory(tc.fn)
+			assertErrorIs(t, err, tc.want)
+		})
+	}
+}
+
+// TestFactory_SingleOutput tests that a factory result is created on Satisfy
+// and reused afterwards.
+func TestFactory_SingleOutput(t *testing.T) {
+	t.Parallel()
+
+	type service struct {
+		Name string
+	}
+
+	calls := 0
+	di := newDI(t)
+
+	if err := di.Factory(func() *service {
+		calls++
+
+		return &service{Name: "factory"}
+	}); err != nil {
+		t.Fatalf("failed to register factory: %v", err)
+	}
+
+	first := struct {
+		Svc *service
+	}{}
+	second := struct {
+		Svc *service
+	}{}
+
+	if err := di.Satisfy(&first); err != nil {
+		t.Fatalf("failed to satisfy first target: %v", err)
+	}
+
+	if err := di.Satisfy(&second); err != nil {
+		t.Fatalf("failed to satisfy second target: %v", err)
+	}
+
+	if first.Svc == nil || first.Svc.Name != "factory" {
+		t.Fatalf("unexpected first factory result: %#v", first.Svc)
+	}
+
+	if first.Svc != second.Svc {
+		t.Errorf("expected factory result to be reused:\nGot:  %v\nWant: %v", second.Svc, first.Svc)
+	}
+
+	if calls != 1 {
+		t.Errorf("unexpected factory calls:\nGot:  %d\nWant: %d", calls, 1)
+	}
+}
+
+// TestFactory_MultipleOutputs tests that a factory can register several types.
+func TestFactory_MultipleOutputs(t *testing.T) {
+	t.Parallel()
+
+	type firstService struct{}
+
+	type secondService struct{}
+
+	di := newDI(t)
+	left := &firstService{}
+	right := &secondService{}
+
+	if err := di.Factory(func() (*firstService, *secondService) {
+		return left, right
+	}); err != nil {
+		t.Fatalf("failed to register factory: %v", err)
+	}
+
+	target := struct {
+		First  *firstService
+		Second *secondService
+	}{}
+
+	if err := di.Satisfy(&target); err != nil {
+		t.Fatalf("failed to satisfy target: %v", err)
+	}
+
+	if target.First != left || target.Second != right {
+		t.Errorf("unexpected factory outputs:\nGot:  %#v\nWant: %v %v", target, left, right)
+	}
+}
+
+// TestFactory_WithErrorOutput tests that an error output is ignored during
+// registration and a nil error is skipped during resolve.
+func TestFactory_WithErrorOutput(t *testing.T) {
+	t.Parallel()
+
+	type service struct {
+		Name string
+	}
+
+	di := newDI(t)
+	svc := &service{Name: "with-error"}
+
+	if err := di.Factory(func() (*service, error) {
+		return svc, nil
+	}); err != nil {
+		t.Fatalf("failed to register factory: %v", err)
+	}
+
+	target := struct {
+		Svc *service
+	}{}
+
+	if err := di.Satisfy(&target); err != nil {
+		t.Fatalf("failed to satisfy target: %v", err)
+	}
+
+	if target.Svc != svc {
+		t.Errorf("unexpected injected service:\nGot:  %v\nWant: %v", target.Svc, svc)
+	}
+}
+
+type contractValueError struct {
+	msg string
+}
+
+func (e contractValueError) Error() string {
+	return e.msg
+}
+
+// TestFactory_ConcreteErrorTypeIsValue tests that a concrete type with an
+// Error method is registered as a regular factory output.
+func TestFactory_ConcreteErrorTypeIsValue(t *testing.T) {
+	t.Parallel()
+
+	type service struct {
+		Name string
+	}
+
+	di := newDI(t)
+	svc := &service{Name: "value-error"}
+
+	if err := di.Factory(func() (*service, contractValueError) {
+		return svc, contractValueError{msg: "boom"}
+	}); err != nil {
+		t.Fatalf("failed to register factory: %v", err)
+	}
+
+	target := struct {
+		Svc *service
+		Err contractValueError
+	}{}
+
+	if err := di.Satisfy(&target); err != nil {
+		t.Fatalf("failed to satisfy target: %v", err)
+	}
+
+	if target.Svc != svc {
+		t.Errorf("unexpected injected service:\nGot:  %v\nWant: %v", target.Svc, svc)
+	}
+
+	if target.Err.msg != "boom" {
+		t.Errorf("unexpected injected value error:\nGot:  %v\nWant: %v", target.Err.msg, "boom")
+	}
+}
+
+// TestFactory_WithDependencies tests that a factory receives provided arguments.
+func TestFactory_WithDependencies(t *testing.T) {
+	t.Parallel()
+
+	type config struct {
+		Name string
+	}
+
+	type service struct {
+		Name string
+	}
+
+	di := newDI(t)
+	cfg := &config{Name: "dep"}
+
+	if err := di.Provide(cfg); err != nil {
+		t.Fatalf("failed to provide config: %v", err)
+	}
+
+	if err := di.Factory(func(c *config) *service {
+		return &service{Name: c.Name}
+	}); err != nil {
+		t.Fatalf("failed to register factory: %v", err)
+	}
+
+	target := struct {
+		Svc *service
+	}{}
+
+	if err := di.Satisfy(&target); err != nil {
+		t.Fatalf("failed to satisfy target: %v", err)
+	}
+
+	if target.Svc == nil || target.Svc.Name != cfg.Name {
+		t.Errorf("unexpected factory result:\nGot:  %#v\nWant name: %s", target.Svc, cfg.Name)
+	}
+}
+
+// TestFactory_CallsProvide tests that a factory can register a value with Provide.
+func TestFactory_CallsProvide(t *testing.T) {
+	t.Parallel()
+
+	type service struct {
+		Name string
+	}
+
+	di := newDI(t)
+	if err := di.Factory(func() *service {
+		if err := di.Provide("from-factory"); err != nil {
+			t.Errorf("failed to provide from factory: %v", err)
+		}
+
+		return &service{Name: "ok"}
+	}); err != nil {
+		t.Fatalf("failed to register factory: %v", err)
+	}
+
+	target := struct {
+		Svc *service
+	}{}
+
+	if err := di.Satisfy(&target); err != nil {
+		t.Fatalf("failed to satisfy target: %v", err)
+	}
+
+	provided := struct {
+		Name string
+	}{}
+
+	if err := di.Satisfy(&provided); err != nil {
+		t.Fatalf("failed to satisfy provided value: %v", err)
+	}
+
+	if provided.Name != "from-factory" {
+		t.Errorf("unexpected provided value:\nGot:  %s\nWant: %s", provided.Name, "from-factory")
+	}
+}
+
+// TestFactory_MultipleTags tests that a factory is available under several tags.
+func TestFactory_MultipleTags(t *testing.T) {
+	t.Parallel()
+
+	type service struct {
+		Name string
+	}
+
+	di := newDI(t)
+	wantName := "multi"
+	calls := 0
+
+	if err := di.Factory(func() *service {
+		calls++
+
+		return &service{Name: wantName}
+	}, "one", "two"); err != nil {
+		t.Fatalf("failed to register tagged factory: %v", err)
+	}
+
+	target := struct {
+		One *service `inject:"one"`
+		Two *service `inject:"two"`
+	}{}
+
+	if err := di.Satisfy(&target); err != nil {
+		t.Fatalf("failed to satisfy tagged target: %v", err)
+	}
+
+	if target.One == nil || target.One.Name != wantName {
+		t.Errorf("unexpected first tagged factory result: %#v", target.One)
+	}
+
+	if target.Two == nil || target.Two.Name != wantName {
+		t.Errorf("unexpected second tagged factory result: %#v", target.Two)
+	}
+
+	if calls != 2 {
+		t.Errorf("unexpected factory calls:\nGot:  %d\nWant: %d", calls, 2)
+	}
+
+	if target.One == target.Two {
+		t.Error("expected tagged factory results to be separate instances")
+	}
+}
+
+// TestFactory_Duplicate tests that Factory rejects a type that is already registered.
+func TestFactory_Duplicate(t *testing.T) {
+	t.Parallel()
+
+	type service struct{}
+
+	di := newDI(t)
+	factory := func() *service { return &service{} }
+
+	if err := di.Factory(factory); err != nil {
+		t.Fatalf("failed to register factory: %v", err)
 	}
 
 	err := di.Factory(factory)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	assertErrorIs(t, err, dino.ErrRegistryKeyExists)
+}
+
+// TestFactory_ConflictsWithProvider tests that Factory rejects a type already provided.
+func TestFactory_ConflictsWithProvider(t *testing.T) {
+	t.Parallel()
+
+	type service struct{}
+
+	di := newDI(t)
+	if err := di.Provide(&service{}); err != nil {
+		t.Fatalf("failed to provide service: %v", err)
 	}
 
-	registry := di.MockRegistry()
-	key := dino.RegistryKey{
-		Tag:  "",
-		Type: reflect.TypeOf(service),
+	err := di.Factory(func() *service { return &service{} })
+	assertErrorIs(t, err, dino.ErrRegistryKeyExists)
+}
+
+// TestFactory_SkipTag tests that Factory rejects the reserved skip tag.
+func TestFactory_SkipTag(t *testing.T) {
+	t.Parallel()
+
+	err := newDI(t).Factory(func() *optionService { return &optionService{} }, "-")
+	assertErrorIs(t, err, dino.ErrInjectSkipTag)
+}
+
+// TestFactory_RegisterError tests that Factory returns a registry Register error.
+func TestFactory_RegisterError(t *testing.T) {
+	t.Parallel()
+
+	factories := newStubRegistry()
+	factories.registerErr = errRegisterFailed
+
+	err := newDIWithRegistries(t, nil, factories).Factory(func() *optionService {
+		return &optionService{}
+	})
+	assertErrorIs(t, err, errRegisterFailed)
+}
+
+// TestSatisfy_InvalidTarget tests that Satisfy rejects invalid targets and tags.
+func TestSatisfy_InvalidTarget(t *testing.T) {
+	t.Parallel()
+
+	type sample struct{}
+
+	testCases := []struct {
+		name   string
+		target any
+		tags   []string
+		want   error
+	}{
+		{name: "nil target", target: nil, want: dino.ErrTargetNil},
+		{name: "typed nil pointer", target: (*sample)(nil), want: dino.ErrTargetNil},
+		{name: "struct value", target: sample{}, want: dino.ErrSatisfyExpected},
+		{name: "int", target: 1, want: dino.ErrSatisfyExpected},
+		{name: "pointer to int", target: new(int), want: dino.ErrSatisfyExpected},
+		{
+			name:   "too many tags",
+			target: &sample{},
+			tags:   []string{"left", "right"},
+			want:   dino.ErrSatisfyMaxOneTag,
+		},
+		{
+			name:   "skip tag",
+			target: &sample{},
+			tags:   []string{"-"},
+			want:   dino.ErrInjectSkipTag,
+		},
 	}
 
-	val, err := registry.Find(key)
-	if err != nil {
-		t.Fatalf("expected key to be found")
-	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	result, ok := val.Interface().(func() *SimpleService)
-	if !ok {
-		t.Fatalf("expected value to be of type *SimpleService")
-	}
-
-	res := result()
-	if res != service {
-		t.Fatalf("expected service to be %v, got %v", service, res)
+			err := newDI(t).Satisfy(tc.target, tc.tags...)
+			assertErrorIs(t, err, tc.want)
+		})
 	}
 }
 
-func TestDino_FactorySingleOutputWithTags(t *testing.T) {
+// TestSatisfy_FieldTagAndFallback tests that a field tag overrides the Satisfy
+// tag and an empty field tag uses the Satisfy tag.
+func TestSatisfy_FieldTagAndFallback(t *testing.T) {
 	t.Parallel()
 
-	type SimpleService struct {
-		Value string
+	type service struct {
+		Name string
 	}
 
-	service := &SimpleService{
-		Value: "tagged",
+	di := newDI(t)
+	primary := &service{Name: "primary"}
+	fallback := &service{Name: "fallback"}
+
+	if err := di.Provide(primary, "primary"); err != nil {
+		t.Fatalf("failed to provide primary service: %v", err)
 	}
 
-	di := dino.New()
-
-	factory := func() *SimpleService {
-		return service
+	if err := di.Provide(fallback, "session"); err != nil {
+		t.Fatalf("failed to provide fallback service: %v", err)
 	}
 
-	err := di.Factory(factory, "tag1", "tag2")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	target := struct {
+		Primary  *service `inject:"primary"`
+		Fallback *service
+	}{}
+
+	if err := di.Satisfy(&target, "session"); err != nil {
+		t.Fatalf("failed to satisfy tagged target: %v", err)
 	}
 
-	registry := di.MockRegistry()
-
-	key1 := dino.RegistryKey{
-		Tag:  "tag1",
-		Type: reflect.TypeOf(service),
+	if target.Primary != primary {
+		t.Errorf("unexpected primary service:\nGot:  %v\nWant: %v", target.Primary, primary)
 	}
 
-	key2 := dino.RegistryKey{
-		Tag:  "tag2",
-		Type: reflect.TypeOf(service),
-	}
-
-	emptyKey := dino.RegistryKey{
-		Tag:  "",
-		Type: reflect.TypeOf(service),
-	}
-
-	val1, err := registry.Find(key1)
-	if err != nil {
-		t.Fatalf("expected key1 to be found")
-	}
-
-	val2, err := registry.Find(key2)
-	if err != nil {
-		t.Fatalf("expected key2 to be found")
-	}
-
-	_, err = registry.Find(emptyKey)
-	if !errors.Is(err, dino.ErrValueNotFound) {
-		t.Fatalf("expected ErrValueNotFound for empty tag, got %v", err)
-	}
-
-	result1, ok := val1.Interface().(func() *SimpleService)
-	if !ok {
-		t.Fatalf("expected value1 to be of type *SimpleService")
-	}
-
-	result2, ok := val2.Interface().(func() *SimpleService)
-	if !ok {
-		t.Fatalf("expected value2 to be of type *SimpleService")
-	}
-
-	res1 := result1()
-	if res1 != service {
-		t.Fatalf("expected service to be %v, got %v", service, res1)
-	}
-
-	res2 := result2()
-	if res2 != service {
-		t.Fatalf("expected service to be %v, got %v", service, res2)
+	if target.Fallback != fallback {
+		t.Errorf("unexpected fallback service:\nGot:  %v\nWant: %v", target.Fallback, fallback)
 	}
 }
 
-func TestDino_FactoryMultipleOutputs(t *testing.T) {
+// TestSatisfy_SkipAndNonZeroFields tests that skipped, non-zero, and unexported
+// fields are left unchanged.
+func TestSatisfy_SkipAndNonZeroFields(t *testing.T) {
 	t.Parallel()
 
-	type ServiceA struct{}
-
-	type ServiceB struct{}
-
-	srvA := &ServiceA{}
-	srvB := &ServiceB{}
-
-	di := dino.New()
-
-	factory := func() (*ServiceA, *ServiceB) {
-		return srvA, srvB
+	type service struct {
+		Name string
 	}
 
-	err := di.Factory(factory)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	di := newDI(t)
+	provided := &service{Name: "provided"}
+	existing := &service{Name: "existing"}
+
+	if err := di.Provide(provided); err != nil {
+		t.Fatalf("failed to provide service: %v", err)
 	}
 
-	registry := di.MockRegistry()
-
-	keyA := dino.RegistryKey{
-		Tag:  "",
-		Type: reflect.TypeOf(srvA),
+	target := struct {
+		Keep   *service
+		Skip   *service `inject:"-"`
+		hidden *service
+		Filled *service
+	}{
+		Keep:   existing,
+		Filled: provided,
 	}
 
-	keyB := dino.RegistryKey{
-		Tag:  "",
-		Type: reflect.TypeOf(srvB),
+	if err := di.Satisfy(&target); err != nil {
+		t.Fatalf("failed to satisfy target: %v", err)
 	}
 
-	valA, err := registry.Find(keyA)
-	if err != nil {
-		t.Fatalf("expected keyA to be found")
+	if target.Keep != existing {
+		t.Errorf("non-zero field was overwritten:\nGot:  %v\nWant: %v", target.Keep, existing)
 	}
 
-	valB, err := registry.Find(keyB)
-	if err != nil {
-		t.Fatalf("expected keyB to be found")
+	if target.Skip != nil {
+		t.Errorf("skipped field was injected: %v", target.Skip)
 	}
 
-	resultA, ok := valA.Interface().(func() (*ServiceA, *ServiceB))
-	if !ok {
-		t.Fatalf("expected valueA to be of type *ServiceA")
+	if target.hidden != nil {
+		t.Errorf("unexported field was injected: %v", target.hidden)
 	}
 
-	resultB, ok := valB.Interface().(func() (*ServiceA, *ServiceB))
-	if !ok {
-		t.Fatalf("expected valueB to be of type *ServiceB")
-	}
-
-	resA1, resB1 := resultA()
-	if resA1 != srvA {
-		t.Fatalf("expected serviceA to be %v, got %v", srvA, resA1)
-	}
-
-	if resB1 != srvB {
-		t.Fatalf("expected serviceB to be %v, got %v", srvB, resB1)
-	}
-
-	resA2, resB2 := resultB()
-	if resA2 != srvA {
-		t.Fatalf("expected serviceA to be %v, got %v", srvA, resA2)
-	}
-
-	if resB2 != srvB {
-		t.Fatalf("expected serviceB to be %v, got %v", srvB, resB2)
+	if target.Filled != provided {
+		t.Errorf("unexpected filled field:\nGot:  %v\nWant: %v", target.Filled, provided)
 	}
 }
 
-func TestDino_FactoryWithNilError(t *testing.T) {
+// TestSatisfy_EmbeddedStruct tests that an embedded struct is resolved as a
+// field of the embedded type.
+func TestSatisfy_EmbeddedStruct(t *testing.T) {
 	t.Parallel()
 
-	factory := func() error {
-		return nil
+	type service struct {
+		Name string
 	}
 
-	registry := NewMockRegistry()
-
-	di := dino.New()
-	di = di.WithRegistry(registry)
-
-	err := di.Factory(factory)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	type Base struct {
+		Svc *service
 	}
 
-	if len(registry.RegisterOn) != 0 {
-		t.Fatalf("expected no registrations in registry, got %d", len(registry.RegisterOn))
+	di := newDI(t)
+	if err := di.Provide(&service{Name: "embedded"}); err != nil {
+		t.Fatalf("failed to provide service: %v", err)
+	}
+
+	target := struct {
+		Base
+	}{}
+
+	err := di.Satisfy(&target)
+	assertErrorIs(t, err, dino.ErrFactoryNotFound)
+
+	if target.Svc != nil {
+		t.Errorf("embedded field was injected: %v", target.Svc)
 	}
 }
 
-func TestDino_FactoryWithOnlyError(t *testing.T) {
+// TestSatisfy_PrimitiveZeroField tests that a zero primitive field is resolved
+// from the container.
+func TestSatisfy_PrimitiveZeroField(t *testing.T) {
 	t.Parallel()
 
-	factory := func() error {
-		return errors.New("some error")
+	di := newDI(t)
+	target := struct {
+		Port int
+	}{}
+
+	err := di.Satisfy(&target)
+	assertErrorIs(t, err, dino.ErrFactoryNotFound)
+
+	if err := di.Provide(8080); err != nil {
+		t.Fatalf("failed to provide port: %v", err)
 	}
 
-	registry := NewMockRegistry()
-
-	di := dino.New()
-	di = di.WithRegistry(registry)
-
-	err := di.Factory(factory)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if err := di.Satisfy(&target); err != nil {
+		t.Fatalf("failed to satisfy target: %v", err)
 	}
 
-	if len(registry.RegisterOn) != 0 {
-		t.Fatalf("expected no registrations in registry, got %d", len(registry.RegisterOn))
+	if target.Port != 8080 {
+		t.Errorf("unexpected injected port:\nGot:  %d\nWant: %d", target.Port, 8080)
 	}
 }
 
-func TestDino_FactoryWithErrorAndOtherOutputs(t *testing.T) {
+// TestSatisfy_PartialInjectLeavesFieldsUnchanged tests that fields stay
+// unchanged when a later lookup fails.
+func TestSatisfy_PartialInjectLeavesFieldsUnchanged(t *testing.T) {
 	t.Parallel()
 
-	type SimpleService struct {
-		Value string
+	type service struct {
+		Name string
 	}
 
-	srv := &SimpleService{
-		Value: "test",
+	di := newDI(t)
+	if err := di.Provide(&service{Name: "partial"}); err != nil {
+		t.Fatalf("failed to provide service: %v", err)
 	}
 
-	factory := func() (*SimpleService, error) {
-		return srv, nil
+	target := struct {
+		Svc  *service
+		Port int
+	}{}
+
+	err := di.Satisfy(&target)
+	assertErrorIs(t, err, dino.ErrFactoryNotFound)
+
+	if target.Svc != nil {
+		t.Errorf("field was assigned after a later lookup failed: %v", target.Svc)
 	}
 
-	registry := NewMockRegistry()
-	registry.RegisterOut = append(registry.RegisterOut, nil)
-
-	di := dino.New()
-	di = di.WithRegistry(registry)
-
-	err := di.Factory(factory)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if len(registry.RegisterOn) != 1 {
-		t.Fatalf("expected 1 registration in registry, got %d", len(registry.RegisterOn))
-	}
-
-	registeredValue := registry.RegisterOn[0].Value
-
-	resultFunc, ok := registeredValue.Interface().(func() (*SimpleService, error))
-	if !ok {
-		t.Fatalf("expected registered value to be of type func() (*SimpleService, error)")
-	}
-
-	result, err := resultFunc()
-	if err != nil {
-		t.Fatalf("unexpected error from result function: %v", err)
-	}
-
-	if result != srv {
-		t.Fatalf("expected service to be %v, got %v", srv, result)
+	if target.Port != 0 {
+		t.Errorf("unexpected port:\nGot:  %d\nWant: %d", target.Port, 0)
 	}
 }
 
-func TestDino_FactoryBindError(t *testing.T) {
+// TestSatisfy_MissingDependency tests that Satisfy fails when a field type
+// is not registered.
+func TestSatisfy_MissingDependency(t *testing.T) {
 	t.Parallel()
 
-	type SimpleService struct{}
+	type service struct{}
 
-	factory := func() *SimpleService {
-		return &SimpleService{}
+	target := struct {
+		Svc *service
+	}{}
+
+	err := newDI(t).Satisfy(&target)
+	assertErrorIs(t, err, dino.ErrFactoryNotFound)
+}
+
+// TestSatisfy_InvokeWithoutArgs tests that Satisfy can call a function
+// without arguments.
+func TestSatisfy_InvokeWithoutArgs(t *testing.T) {
+	t.Parallel()
+
+	called := false
+
+	err := newDI(t).Satisfy(func() {
+		called = true
+	})
+	if err != nil {
+		t.Fatalf("failed to invoke function: %v", err)
 	}
 
-	registry := NewMockRegistry()
-	registry.RegisterOut = append(registry.RegisterOut, errors.New("some bind error"))
+	if !called {
+		t.Fatal("expected function to be called")
+	}
+}
 
-	di := dino.New()
-	di = di.WithRegistry(registry)
+// TestSatisfy_InvokeWithDependencies tests that Satisfy resolves function arguments.
+func TestSatisfy_InvokeWithDependencies(t *testing.T) {
+	t.Parallel()
 
-	err := di.Factory(factory)
+	type service struct {
+		Name string
+	}
+
+	di := newDI(t)
+	svc := &service{Name: "invoke"}
+
+	if err := di.Provide(svc); err != nil {
+		t.Fatalf("failed to provide service: %v", err)
+	}
+
+	var got *service
+
+	err := di.Satisfy(func(s *service) {
+		got = s
+	})
+	if err != nil {
+		t.Fatalf("failed to invoke function: %v", err)
+	}
+
+	if got != svc {
+		t.Errorf("unexpected function argument:\nGot:  %v\nWant: %v", got, svc)
+	}
+}
+
+// TestSatisfy_InvokeVariadic tests that Satisfy passes a provided slice to a
+// variadic function.
+func TestSatisfy_InvokeVariadic(t *testing.T) {
+	t.Parallel()
+
+	di := newDI(t)
+	nums := []int{1, 2, 3}
+
+	if err := di.Provide(nums); err != nil {
+		t.Fatalf("failed to provide slice: %v", err)
+	}
+
+	var got []int
+
+	err := di.Satisfy(func(values ...int) {
+		got = values
+	})
+	if err != nil {
+		t.Fatalf("failed to invoke variadic function: %v", err)
+	}
+
+	if !reflect.DeepEqual(got, nums) {
+		t.Errorf("unexpected variadic arguments:\nGot:  %v\nWant: %v", got, nums)
+	}
+}
+
+// TestSatisfy_InvokeReturnsError tests that Satisfy returns an error produced
+// by the invoked function.
+func TestSatisfy_InvokeReturnsError(t *testing.T) {
+	t.Parallel()
+
+	want := errors.New("invoke failed")
+
+	err := newDI(t).Satisfy(func() error {
+		return want
+	})
+	assertErrorIs(t, err, want)
+}
+
+type contractTypedNilError struct{}
+
+func (e *contractTypedNilError) Error() string {
+	if e == nil {
+		return "nil custom error"
+	}
+
+	return "custom error"
+}
+
+// TestSatisfy_InvokeTypedNilError tests that Satisfy returns a typed nil
+// error produced by the invoked function.
+func TestSatisfy_InvokeTypedNilError(t *testing.T) {
+	t.Parallel()
+
+	err := newDI(t).Satisfy(func() error {
+		var typedNil *contractTypedNilError
+
+		return typedNil
+	})
 	if err == nil {
-		t.Fatalf("expected error from Factory, got nil")
+		t.Fatal("expected typed nil error to be returned")
 	}
 
-	if !strings.Contains(err.Error(), "some bind error") {
-		t.Fatalf("expected error message to contain 'some bind error', got %s", err.Error())
-	}
-
-	if !strings.Contains(err.Error(), "failed to bind factory function output") {
-		t.Fatalf(
-			"expected error message to contain 'failed to bind factory function output', got %s",
-			err.Error(),
-		)
-	}
+	assertErrorIs(t, err, (*contractTypedNilError)(nil))
 }
 
-func TestDino_FactoryIntegerWithoutTag(t *testing.T) {
+// TestSatisfy_InvokeMissingDependency tests that Satisfy fails when a function
+// argument is not registered.
+func TestSatisfy_InvokeMissingDependency(t *testing.T) {
 	t.Parallel()
 
-	value := 42
-	di := dino.New()
-
-	err := di.Factory(func() int {
-		return value
-	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	registry := di.MockRegistry()
-	key := dino.RegistryKey{
-		Tag:  "",
-		Type: reflect.TypeOf(value),
-	}
-
-	val, err := registry.Find(key)
-	if err != nil {
-		t.Fatalf("expected key to be found")
-	}
-
-	result, ok := val.Interface().(func() int)
-	if !ok {
-		t.Fatalf("expected value to be of type func() int")
-	}
-
-	res := result()
-	if res != value {
-		t.Fatalf("expected result to be %d, got %d", value, res)
-	}
+	err := newDI(t).Satisfy(func(string) {})
+	assertErrorIs(t, err, dino.ErrFactoryNotFound)
 }
 
-func TestDino_FactoryIntegerWithTag(t *testing.T) {
+// TestSatisfy_FactoryReturnsError tests that Satisfy returns an error produced
+// by a factory.
+func TestSatisfy_FactoryReturnsError(t *testing.T) {
 	t.Parallel()
 
-	value := 100
-	di := dino.New()
+	type service struct{}
 
-	err := di.Factory(func() int {
-		return value
-	}, "intTag")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	want := errors.New("factory failed")
+	di := newDI(t)
+
+	if err := di.Factory(func() (*service, error) {
+		return nil, want
+	}); err != nil {
+		t.Fatalf("failed to register factory: %v", err)
 	}
 
-	registry := di.MockRegistry()
-	key1 := dino.RegistryKey{
-		Tag:  "intTag",
-		Type: reflect.TypeOf(value),
-	}
+	target := struct {
+		Svc *service
+	}{}
 
-	val, err := registry.Find(key1)
-	if err != nil {
-		t.Fatalf("expected key to be found")
-	}
-
-	result, ok := val.Interface().(func() int)
-	if !ok {
-		t.Fatalf("expected value to be of type func() int")
-	}
-
-	res := result()
-	if res != value {
-		t.Fatalf("expected result to be %d, got %d", value, res)
-	}
-
-	key2 := dino.RegistryKey{
-		Tag:  "",
-		Type: reflect.TypeOf(value),
-	}
-
-	_, err = registry.Find(key2)
-	if !errors.Is(err, dino.ErrValueNotFound) {
-		t.Fatalf("expected ErrValueNotFound for empty tag, got %v", err)
-	}
+	err := di.Satisfy(&target)
+	assertErrorIs(t, err, want)
 }
 
-func TestDino_FactoryStringWithoutTag(t *testing.T) {
+// TestSatisfy_FactoryTypedNilError tests that Satisfy returns a typed nil
+// error produced by a factory.
+func TestSatisfy_FactoryTypedNilError(t *testing.T) {
 	t.Parallel()
 
-	value := "hello dino"
-	di := dino.New()
-
-	err := di.Factory(func() string {
-		return value
-	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	registry := di.MockRegistry()
-	key := dino.RegistryKey{
-		Tag:  "",
-		Type: reflect.TypeOf(value),
-	}
-
-	val, err := registry.Find(key)
-	if err != nil {
-		t.Fatalf("expected key to be found")
-	}
-
-	result, ok := val.Interface().(func() string)
-	if !ok {
-		t.Fatalf("expected value to be of type func() string")
-	}
-
-	res := result()
-	if res != value {
-		t.Fatalf("expected result to be '%s', got '%s'", value, res)
-	}
-}
-
-func TestDino_FactoryStringWithTag(t *testing.T) {
-	t.Parallel()
-
-	value := "tagged string"
-	di := dino.New()
-
-	err := di.Factory(func() string {
-		return value
-	}, "stringTag")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	registry := di.MockRegistry()
-	key1 := dino.RegistryKey{
-		Tag:  "stringTag",
-		Type: reflect.TypeOf(value),
-	}
-
-	val, err := registry.Find(key1)
-	if err != nil {
-		t.Fatalf("expected key to be found")
-	}
-
-	result, ok := val.Interface().(func() string)
-	if !ok {
-		t.Fatalf("expected value to be of type func() string")
-	}
-
-	res := result()
-	if res != value {
-		t.Fatalf("expected result to be '%s', got '%s'", value, res)
-	}
-
-	key2 := dino.RegistryKey{
-		Tag:  "",
-		Type: reflect.TypeOf(value),
-	}
-
-	_, err = registry.Find(key2)
-	if !errors.Is(err, dino.ErrValueNotFound) {
-		t.Fatalf("expected ErrValueNotFound for empty tag, got %v", err)
-	}
-}
-
-func TestDino_FactoryConcurrentAccess(t *testing.T) {
-	t.Parallel()
-
-	di := dino.New()
-	wg := sync.WaitGroup{}
-
-	for i := range 100 {
-		wg.Go(func() {
-			err := di.Factory(func() int {
-				return i
-			}, fmt.Sprintf("concurrentTag%d", i))
-			if err != nil {
-				t.Fatalf("unexpected error during factory registration: %v", err)
-			}
-		})
-	}
-
-	wg.Wait()
-
-	for idx := range 100 {
-		keyNum := dino.RegistryKey{
-			Tag:  fmt.Sprintf("concurrentTag%d", idx),
-			Type: reflect.TypeOf(0),
-		}
-
-		registry := di.MockRegistry()
-
-		val, err := registry.Find(keyNum)
-		if err != nil {
-			t.Fatalf("expected key %v to be found", keyNum)
-		}
-
-		result, ok := val.Interface().(func() int)
-		if !ok {
-			t.Fatalf("expected value to be of type func() int")
-		}
-
-		res := result()
-		if res != idx {
-			t.Fatalf("expected result to be %d, got %d", idx, res)
-		}
-	}
-}
-
-func TestDino_SingletonNilValue(t *testing.T) {
-	t.Parallel()
-
-	di := dino.New()
-
-	err := di.Singleton(nil)
-	if !errors.Is(err, dino.ErrInvalidInputValue) {
-		t.Fatalf("expected ErrInvalidInputValue, got %v", err)
-	}
-
-	if !strings.Contains(err.Error(), "singleton value cannot be nil") {
-		t.Fatalf(
-			"expected error message to contain 'singleton value cannot be nil', got %s",
-			err.Error(),
-		)
-	}
-}
-
-func TestDino_SingletonWithoutTags(t *testing.T) {
-	t.Parallel()
-
-	type SimpleService struct {
-		Value string
-	}
-
-	srv := &SimpleService{
-		Value: "singleton",
-	}
-
-	di := dino.New()
-
-	err := di.Singleton(srv)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	registry := di.MockRegistry()
-	key := dino.RegistryKey{
-		Tag:  "",
-		Type: reflect.TypeOf(srv),
-	}
-
-	val, err := registry.Find(key)
-	if err != nil {
-		t.Fatalf("expected key to be found")
-	}
-
-	result, ok := val.Interface().(*SimpleService)
-	if !ok {
-		t.Fatalf("expected value to be of type *SimpleService")
-	}
-
-	if result != srv {
-		t.Fatalf("expected service to be %v, got %v", srv, result)
-	}
-}
-
-func TestDino_SingletonWithTags(t *testing.T) {
-	t.Parallel()
-
-	type SimpleService struct {
-		Value string
-	}
-
-	srv := &SimpleService{
-		Value: "tagged singleton",
-	}
-
-	di := dino.New()
-
-	err := di.Singleton(srv, "tagA", "tagB")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	registry := di.MockRegistry()
-
-	keyA := dino.RegistryKey{
-		Tag:  "tagA",
-		Type: reflect.TypeOf(srv),
-	}
-
-	keyB := dino.RegistryKey{
-		Tag:  "tagB",
-		Type: reflect.TypeOf(srv),
-	}
-
-	emptyKey := dino.RegistryKey{
-		Tag:  "",
-		Type: reflect.TypeOf(srv),
-	}
-
-	valA, err := registry.Find(keyA)
-	if err != nil {
-		t.Fatalf("expected keyA to be found")
-	}
-
-	valB, err := registry.Find(keyB)
-	if err != nil {
-		t.Fatalf("expected keyB to be found")
-	}
-
-	_, err = registry.Find(emptyKey)
-	if !errors.Is(err, dino.ErrValueNotFound) {
-		t.Fatalf("expected ErrValueNotFound for empty tag, got %v", err)
-	}
-
-	resultA, ok := valA.Interface().(*SimpleService)
-	if !ok {
-		t.Fatalf("expected valueA to be of type *SimpleService")
-	}
-
-	resultB, ok := valB.Interface().(*SimpleService)
-	if !ok {
-		t.Fatalf("expected valueB to be of type *SimpleService")
-	}
-
-	if resultA != srv {
-		t.Fatalf("expected serviceA to be %v, got %v", srv, resultA)
-	}
-
-	if resultB != srv {
-		t.Fatalf("expected serviceB to be %v, got %v", srv, resultB)
-	}
-}
-
-func TestDino_SingletonFunctionValue(t *testing.T) {
-	t.Parallel()
-
-	di := dino.New()
-
-	err := di.Singleton(func() int {
-		return 7
-	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	registry := di.MockRegistry()
-	key := dino.RegistryKey{
-		Tag:  "",
-		Type: reflect.TypeOf(func() int { return 0 }),
-	}
-
-	val, err := registry.Find(key)
-	if err != nil {
-		t.Fatalf("expected key to be found")
-	}
-
-	result, ok := val.Interface().(func() int)
-	if !ok {
-		t.Fatalf("expected value to be of type func() int")
-	}
-
-	res := result()
-	if res != 7 {
-		t.Fatalf("expected result to be 7, got %d", res)
-	}
-}
-
-func TestDino_SingletonIntegerWithoutTag(t *testing.T) {
-	t.Parallel()
-
-	value := 256
-	di := dino.New()
-
-	err := di.Singleton(value)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	registry := di.MockRegistry()
-	key := dino.RegistryKey{
-		Tag:  "",
-		Type: reflect.TypeOf(value),
-	}
-
-	val, err := registry.Find(key)
-	if err != nil {
-		t.Fatalf("expected key to be found")
-	}
-
-	result, ok := val.Interface().(int)
-	if !ok {
-		t.Fatalf("expected value to be of type int")
-	}
-
-	if result != value {
-		t.Fatalf("expected result to be %d, got %d", value, result)
-	}
-}
-
-func TestDino_SingletonIntegerWithTag(t *testing.T) {
-	t.Parallel()
-
-	value := 512
-	di := dino.New()
-
-	err := di.Singleton(value, "intSingletonTag")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	registry := di.MockRegistry()
-	key1 := dino.RegistryKey{
-		Tag:  "intSingletonTag",
-		Type: reflect.TypeOf(value),
-	}
-
-	val, err := registry.Find(key1)
-	if err != nil {
-		t.Fatalf("expected key to be found")
-	}
-
-	result, ok := val.Interface().(int)
-	if !ok {
-		t.Fatalf("expected value to be of type int")
-	}
-
-	if result != value {
-		t.Fatalf("expected result to be %d, got %d", value, result)
-	}
-
-	key2 := dino.RegistryKey{
-		Tag:  "",
-		Type: reflect.TypeOf(value),
-	}
-
-	_, err = registry.Find(key2)
-	if !errors.Is(err, dino.ErrValueNotFound) {
-		t.Fatalf("expected ErrValueNotFound for empty tag, got %v", err)
-	}
-}
-
-func TestDino_SingletonStringWithoutTag(t *testing.T) {
-	t.Parallel()
-
-	value := "singleton string"
-	di := dino.New()
-
-	err := di.Singleton(value)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	registry := di.MockRegistry()
-	key := dino.RegistryKey{
-		Tag:  "",
-		Type: reflect.TypeOf(value),
-	}
-
-	val, err := registry.Find(key)
-	if err != nil {
-		t.Fatalf("expected key to be found")
-	}
-
-	result, ok := val.Interface().(string)
-	if !ok {
-		t.Fatalf("expected value to be of type string")
-	}
-
-	if result != value {
-		t.Fatalf("expected result to be '%s', got '%s'", value, result)
-	}
-}
-
-func TestDino_SingletonStringWithTag(t *testing.T) {
-	t.Parallel()
-
-	value := "tagged singleton string"
-	di := dino.New()
-
-	err := di.Singleton(value, "stringSingletonTag")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	registry := di.MockRegistry()
-	key1 := dino.RegistryKey{
-		Tag:  "stringSingletonTag",
-		Type: reflect.TypeOf(value),
-	}
-
-	val, err := registry.Find(key1)
-	if err != nil {
-		t.Fatalf("expected key to be found")
-	}
-
-	result, ok := val.Interface().(string)
-	if !ok {
-		t.Fatalf("expected value to be of type string")
-	}
-
-	if result != value {
-		t.Fatalf("expected result to be '%s', got '%s'", value, result)
-	}
-
-	key2 := dino.RegistryKey{
-		Tag:  "",
-		Type: reflect.TypeOf(value),
-	}
-
-	_, err = registry.Find(key2)
-	if !errors.Is(err, dino.ErrValueNotFound) {
-		t.Fatalf("expected ErrValueNotFound for empty tag, got %v", err)
-	}
-}
-
-func TestDino_SingletonErrorValue(t *testing.T) {
-	t.Parallel()
-
-	di := dino.New()
-	expectedErr := errors.New("singleton error")
-
-	err := di.Singleton(expectedErr)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	registry := di.MockRegistry()
-	key := dino.RegistryKey{
-		Tag:  "",
-		Type: reflect.TypeOf(expectedErr),
-	}
-
-	val, err := registry.Find(key)
-	if err != nil {
-		t.Fatalf("expected key to be found")
-	}
-
-	result, ok := val.Interface().(error)
-	if !ok {
-		t.Fatalf("expected value to be of type error")
-	}
-
-	if !errors.Is(result, expectedErr) {
-		t.Fatalf("expected result to be %v, got %v", expectedErr, result)
-	}
-}
-
-func TestDino_SingletonBindError(t *testing.T) {
-	t.Parallel()
-
-	registry := NewMockRegistry()
-	expectedErr := errors.New("some bind error")
-
-	di := dino.New()
-	di = di.WithRegistry(registry)
-
-	registry.RegisterOut = append(registry.RegisterOut, expectedErr)
-
-	err := di.Singleton(5)
-	if !errors.Is(err, expectedErr) {
-		t.Fatalf("expected bind error to be %v, got %v", expectedErr, err)
-	}
-
-	if len(registry.RegisterOn) != 1 {
-		t.Fatalf("expected 1 registration in registry, got %d", len(registry.RegisterOn))
-	}
-
-	if !errors.Is(registry.RegisterOut[0], expectedErr) {
-		t.Fatalf("expected bind error to be %v, got %v", expectedErr, registry.RegisterOut[0])
-	}
-}
-
-func TestDino_SingletonConcurrentAccess(t *testing.T) {
-	t.Parallel()
-
-	di := dino.New()
-	wg := sync.WaitGroup{}
-
-	for i := range 100 {
-		wg.Go(func() {
-			err := di.Singleton(i, fmt.Sprintf("singletonTag%d", i))
-			if err != nil {
-				t.Fatalf("unexpected error during singleton registration: %v", err)
-			}
-		})
+	type service struct {
+		Name string
 	}
 
-	wg.Wait()
+	di := newDI(t)
+	if err := di.Factory(func() (*service, error) {
+		var typedNil *contractTypedNilError
 
-	for idx := range 100 {
-		keyNum := dino.RegistryKey{
-			Tag:  fmt.Sprintf("singletonTag%d", idx),
-			Type: reflect.TypeFor[int](),
-		}
-
-		registry := di.MockRegistry()
-
-		val, err := registry.Find(keyNum)
-		if err != nil {
-			t.Fatalf("expected key %v to be found", keyNum)
-		}
-
-		result, ok := val.Interface().(int)
-		if !ok {
-			t.Fatalf("expected value to be of type int")
-		}
-
-		if result != idx {
-			t.Fatalf("expected result to be %d, got %d", idx, result)
-		}
-	}
-}
-
-func TestDino_InjectNilTarget(t *testing.T) {
-	t.Parallel()
-
-	di := dino.New()
-
-	err := di.Inject(nil)
-	if !errors.Is(err, dino.ErrInvalidInputValue) {
-		t.Fatalf("expected ErrInvalidInputValue, got %v", err)
-	}
-
-	if !strings.Contains(err.Error(), "inject target cannot be nil") {
-		t.Fatalf(
-			"expected error message to contain 'inject target cannot be nil', got %s",
-			err.Error(),
-		)
-	}
-}
-
-func TestDino_InjectNotStruct(t *testing.T) {
-	t.Parallel()
-
-	di := dino.New()
-
-	err := di.Inject(42)
-	if !errors.Is(err, dino.ErrExpectedStruct) {
-		t.Fatalf("expected ErrExpectedStruct, got %v", err)
-	}
-
-	if !strings.Contains(err.Error(), "failed to inject dependencies:") {
-		t.Fatalf(
-			"expected error message to contain 'failed to inject dependencies:', got %s",
-			err.Error(),
-		)
-	}
-}
-
-func TestDino_InjectUnregisteredSingleDependency(t *testing.T) {
-	t.Parallel()
-
-	type ServiceA struct {
-		Value string
-	}
-
-	type Consumer struct {
-		A *ServiceA
-	}
-
-	di := dino.New()
-	consumer := new(Consumer)
-
-	err := di.Inject(consumer)
-	if err != nil {
-		t.Fatalf("unexpected error during injection: %v", err)
-	}
-
-	if consumer.A == nil {
-		t.Fatalf("expected ServiceA to be injected, got nil")
-	}
-
-	if consumer.A.Value != "" {
-		t.Fatalf("expected ServiceA.Value to be empty, got '%s'", consumer.A.Value)
-	}
-}
-
-func TestDino_InjectUnregisteredSingleDependencyWithTag(t *testing.T) {
-	t.Parallel()
-
-	type ServiceA struct {
-		Value string
-	}
-
-	type Consumer struct {
-		A *ServiceA `inject:"tagged"`
-	}
-
-	di := dino.New()
-	consumer := new(Consumer)
-
-	err := di.Inject(consumer)
-	if err != nil {
-		t.Fatalf("unexpected error during injection: %v", err)
-	}
-
-	if consumer.A == nil {
-		t.Fatalf("expected ServiceA to be injected, got nil")
-	}
-
-	if consumer.A.Value != "" {
-		t.Fatalf("expected ServiceA.Value to be empty, got '%s'", consumer.A.Value)
-	}
-}
-
-func TestDino_InjectUnregisteredMultipleDependency(t *testing.T) {
-	t.Parallel()
-
-	type ServiceA struct {
-		Value string
-	}
-
-	type ServiceB struct {
-		Number int
-	}
-
-	type Consumer struct {
-		A *ServiceA
-		B *ServiceB
-	}
-
-	di := dino.New()
-	consumer := new(Consumer)
-
-	err := di.Inject(consumer)
-	if err != nil {
-		t.Fatalf("unexpected error during injection: %v", err)
-	}
-
-	if consumer.A == nil {
-		t.Fatalf("expected ServiceA to be injected, got nil")
-	}
-
-	if consumer.A.Value != "" {
-		t.Fatalf("expected ServiceA.Value to be empty, got '%s'", consumer.A.Value)
-	}
-
-	if consumer.B == nil {
-		t.Fatalf("expected ServiceB to be injected, got nil")
-	}
-
-	if consumer.B.Number != 0 {
-		t.Fatalf("expected ServiceB.Number to be 0, got %d", consumer.B.Number)
-	}
-}
-
-func TestDino_InjectUnregisteredMultipleDependencyWithTags(t *testing.T) {
-	t.Parallel()
-
-	type ServiceA struct {
-		Value string
-	}
-
-	type ServiceB struct {
-		Number int
-	}
-
-	type Consumer struct {
-		A *ServiceA `inject:"serviceB"`
-		B *ServiceB `inject:"serviceA"`
-	}
-
-	di := dino.New()
-	consumer := new(Consumer)
-
-	err := di.Inject(consumer)
-	if err != nil {
-		t.Fatalf("unexpected error during injection: %v", err)
-	}
-
-	if consumer.A == nil {
-		t.Fatalf("expected ServiceA to be injected, got nil")
-	}
-
-	if consumer.A.Value != "" {
-		t.Fatalf("expected ServiceA.Value to be empty, got '%s'", consumer.A.Value)
-	}
-
-	if consumer.B == nil {
-		t.Fatalf("expected ServiceB to be injected, got nil")
-	}
-
-	if consumer.B.Number != 0 {
-		t.Fatalf("expected ServiceB.Number to be 0, got %d", consumer.B.Number)
-	}
-}
-
-func TestDino_InjectRegisteredSingleDependency(t *testing.T) {
-	t.Parallel()
-
-	type ServiceA struct {
-		Value string
-	}
-
-	type Consumer struct {
-		A *ServiceA
-	}
-
-	di := dino.New()
-
-	srvA := &ServiceA{
-		Value: "injected value",
-	}
-
-	err := di.Singleton(srvA)
-	if err != nil {
-		t.Fatalf("unexpected error during singleton registration: %v", err)
-	}
-
-	consumer := new(Consumer)
-
-	err = di.Inject(consumer)
-	if err != nil {
-		t.Fatalf("unexpected error during injection: %v", err)
-	}
-
-	if consumer.A == nil {
-		t.Fatalf("expected ServiceA to be injected, got nil")
-	}
-
-	if consumer.A != srvA {
-		t.Fatalf("expected ServiceA to be %v, got %v", srvA, consumer.A)
-	}
-
-	if consumer.A.Value != "injected value" {
-		t.Fatalf("expected ServiceA.Value to be 'injected value', got '%s'", consumer.A.Value)
-	}
-}
-
-func TestDino_InjectRegisteredSingleDependencyWithTag(t *testing.T) {
-	t.Parallel()
-
-	type Service struct {
-		Value string
-	}
-
-	type Consumer struct {
-		Srv *Service `inject:"tagged"`
-	}
-
-	di := dino.New()
-
-	srvA := &Service{
-		Value: "tagged injected value",
-	}
-
-	srvB := &Service{
-		Value: "untagged injected value",
-	}
-
-	if err := di.Singleton(srvA, "tagged"); err != nil {
-		t.Fatalf("unexpected error during singleton registration: %v", err)
-	}
-
-	if err := di.Singleton(srvB); err != nil {
-		t.Fatalf("unexpected error during singleton registration: %v", err)
-	}
-
-	consumer := new(Consumer)
-
-	if err := di.Inject(consumer); err != nil {
-		t.Fatalf("unexpected error during injection: %v", err)
-	}
-
-	if consumer.Srv == nil {
-		t.Fatalf("expected Service to be injected, got nil")
-	}
-
-	if consumer.Srv != srvA {
-		t.Fatalf("expected Service to be %v, got %v", srvA, consumer.Srv)
-	}
-
-	if consumer.Srv.Value != "tagged injected value" {
-		t.Fatalf(
-			"expected Service.Value to be 'tagged injected value', got '%s'",
-			consumer.Srv.Value,
-		)
-	}
-}
-
-func TestDino_InjectNestedDependency(t *testing.T) {
-	t.Parallel()
-
-	type ServiceA struct {
-		Value string
-	}
-
-	type ServiceB struct {
-		A *ServiceA
-	}
-
-	type Consumer struct {
-		B *ServiceB
-	}
-
-	di := dino.New()
-
-	srvA := &ServiceA{
-		Value: "nested injected value",
-	}
-
-	if err := di.Singleton(srvA); err != nil {
-		t.Fatalf("unexpected error during singleton registration: %v", err)
-	}
-
-	consumer := new(Consumer)
-
-	if err := di.Inject(consumer); err != nil {
-		t.Fatalf("unexpected error during injection: %v", err)
-	}
-
-	if consumer.B == nil {
-		t.Fatalf("expected ServiceB to be injected, got nil")
+		return &service{Name: "typed-nil"}, typedNil
+	}); err != nil {
+		t.Fatalf("failed to register factory: %v", err)
 	}
-
-	if consumer.B.A == nil {
-		t.Fatalf("expected ServiceA to be injected into ServiceB, got nil")
-	}
-
-	if consumer.B.A != srvA {
-		t.Fatalf("expected ServiceA to be %v, got %v", srvA, consumer.B.A)
-	}
-
-	if consumer.B.A.Value != "nested injected value" {
-		t.Fatalf(
-			"expected ServiceA.Value to be 'nested injected value', got '%s'",
-			consumer.B.A.Value,
-		)
-	}
-}
-
-func TestDino_InjectConcurrentAccess(t *testing.T) {
-	t.Parallel()
-
-	type Service struct {
-		Number int
-	}
-
-	type Consumer struct {
-		Srv *Service
-	}
-
-	di := dino.New()
-
-	srv := &Service{
-		Number: 999,
-	}
-
-	if err := di.Singleton(srv); err != nil {
-		t.Fatalf("unexpected error during singleton registration: %v", err)
-	}
-
-	consumerList := make([]*Consumer, 100)
-	wg := sync.WaitGroup{}
-
-	for idx := range 100 {
-		wg.Go(func() {
-			consumer := new(Consumer)
-
-			if err := di.Inject(consumer); err != nil {
-				t.Fatalf("unexpected error during injection: %v", err)
-			}
-
-			consumerList[idx] = consumer
-		})
-	}
-
-	wg.Wait()
-
-	for idx, consumer := range consumerList {
-		if consumer.Srv == nil {
-			t.Fatalf("expected Service to be injected in consumer %d, got nil", idx)
-		}
-
-		if consumer.Srv != srv {
-			t.Fatalf("expected Service to be %v in consumer %d, got %v", srv, idx, consumer.Srv)
-		}
-
-		if consumer.Srv.Number != 999 {
-			t.Fatalf(
-				"expected Service.Number to be 999 in consumer %d, got %d",
-				idx,
-				consumer.Srv.Number,
-			)
-		}
-	}
-}
-
-func TestDino_InvokeNilFunction(t *testing.T) {
-	t.Parallel()
-
-	di := dino.New()
-
-	results, err := di.Invoke(nil)
-	if !errors.Is(err, dino.ErrInvalidInputValue) {
-		t.Fatalf("expected ErrInvalidInputValue, got %v", err)
-	}
-
-	if !strings.Contains(err.Error(), "function to invoke cannot be nil") {
-		t.Fatalf(
-			"expected error message to contain 'function to invoke cannot be nil', got %s",
-			err.Error(),
-		)
-	}
-
-	if results != nil {
-		t.Fatalf("expected results to be nil, got %v", results)
-	}
-}
-
-func TestDino_InvokeNotFunction(t *testing.T) {
-	t.Parallel()
-
-	di := dino.New()
-
-	results, err := di.Invoke(42)
-	if !errors.Is(err, dino.ErrInvalidInputValue) {
-		t.Fatalf("expected ErrInvalidInputValue, got %v", err)
-	}
-
-	if !strings.Contains(err.Error(), "invoke expected a function") {
-		t.Fatalf(
-			"expected error message to contain 'invoke expected a function', got %s",
-			err.Error(),
-		)
-	}
-
-	if results != nil {
-		t.Fatalf("expected results to be nil, got %v", results)
-	}
-}
-
-func TestDino_InvokeError(t *testing.T) {
-	t.Parallel()
-
-	key := dino.RegistryKey{
-		Tag:  "",
-		Type: reflect.TypeFor[int](),
-	}
-
-	registry := new(dino.SyncMapRegistry)
-	registry.MockRegister(key, "this is not a reflect.Value")
 
-	di := dino.New().WithRegistry(registry)
+	target := struct {
+		Svc *service
+	}{}
 
-	results, err := di.Invoke(func(i int) int { return i })
+	err := di.Satisfy(&target)
 	if err == nil {
-		t.Fatalf("expected error from Invoke, got nil")
+		t.Fatal("expected typed nil factory error to be returned")
 	}
 
-	if !strings.Contains(err.Error(), "failed to invoke function:") {
-		t.Fatalf(
-			"expected error message to contain 'failed to invoke function:', got %s",
-			err.Error(),
-		)
-	}
+	assertErrorIs(t, err, (*contractTypedNilError)(nil))
 
-	if results != nil {
-		t.Fatalf("expected results to be nil, got %v", results)
+	if target.Svc != nil {
+		t.Errorf("field was assigned after factory error: %v", target.Svc)
 	}
 }
 
-func TestDino_InvokeWithoutFunctionArgument(t *testing.T) {
+// TestSatisfy_FactoryErrorRetry tests that Satisfy calls a factory again
+// after the factory returns an error.
+func TestSatisfy_FactoryErrorRetry(t *testing.T) {
 	t.Parallel()
 
-	di := dino.New()
-
-	results, err := di.Invoke(func() int { return 51 })
-	if err != nil {
-		t.Fatalf("unexpected error from Invoke: %v", err)
+	type service struct {
+		Name string
 	}
 
-	if len(results) != 1 {
-		t.Fatalf("expected 1 result from Invoke, got %d", len(results))
-	}
+	di := newDI(t)
+	calls := 0
 
-	result, ok := results[0].(int)
-	if !ok {
-		t.Fatalf("expected result to be of type int, got %T", results[0])
-	}
-
-	if result != 51 {
-		t.Fatalf("expected result to be 51, got %d", result)
-	}
-}
-
-func TestDino_InvokeWithSingleFunctionArgument(t *testing.T) {
-	t.Parallel()
-
-	type Service struct {
-		Value string
-	}
-
-	srv := &Service{
-		Value: "service value",
-	}
-
-	di := dino.New()
-
-	if err := di.Singleton(srv); err != nil {
-		t.Fatalf("unexpected error during singleton registration: %v", err)
-	}
-
-	results, err := di.Invoke(func(s *Service) string {
-		return s.Value
-	})
-	if err != nil {
-		t.Fatalf("unexpected error from Invoke: %v", err)
-	}
-
-	if len(results) != 1 {
-		t.Fatalf("expected 1 result from Invoke, got %d", len(results))
-	}
-
-	result, ok := results[0].(string)
-	if !ok {
-		t.Fatalf("expected result to be of type string, got %T", results[0])
-	}
-
-	if result != "service value" {
-		t.Fatalf("expected result to be 'service value', got '%s'", result)
-	}
-}
-
-func TestDino_InvokeWithMultipleFunctionArguments(t *testing.T) {
-	t.Parallel()
-
-	type ServiceA struct {
-		Value string
-	}
-
-	type ServiceB struct {
-		Number int
-	}
-
-	srvA := &ServiceA{
-		Value: "service A value",
-	}
-
-	srvB := &ServiceB{
-		Number: 123,
-	}
-
-	di := dino.New()
-
-	if err := di.Singleton(srvA); err != nil {
-		t.Fatalf("unexpected error during singleton registration: %v", err)
-	}
-
-	if err := di.Singleton(srvB); err != nil {
-		t.Fatalf("unexpected error during singleton registration: %v", err)
-	}
-
-	results, err := di.Invoke(func(a *ServiceA, b *ServiceB) (string, int) {
-		return a.Value, b.Number
-	})
-	if err != nil {
-		t.Fatalf("unexpected error from Invoke: %v", err)
-	}
-
-	if len(results) != 2 {
-		t.Fatalf("expected 2 results from Invoke, got %d", len(results))
-	}
-
-	resultA, ok := results[0].(string)
-	if !ok {
-		t.Fatalf("expected first result to be of type string, got %T", results[0])
-	}
-
-	resultB, ok := results[1].(int)
-	if !ok {
-		t.Fatalf("expected second result to be of type int, got %T", results[1])
-	}
-
-	if resultA != "service A value" {
-		t.Fatalf("expected first result to be 'service A value', got '%s'", resultA)
-	}
-
-	if resultB != 123 {
-		t.Fatalf("expected second result to be 123, got %d", resultB)
-	}
-}
-
-func TestDino_InvokeWithFunctionReturnError(t *testing.T) {
-	t.Parallel()
-
-	type Service struct {
-		Value string
-	}
-
-	srv := &Service{
-		Value: "service value",
-	}
-
-	expectedErr := errors.New("function error")
-
-	di := dino.New()
-
-	if err := di.Singleton(srv); err != nil {
-		t.Fatalf("unexpected error during singleton registration: %v", err)
-	}
-
-	results, err := di.Invoke(func(s *Service) (string, error) {
-		return s.Value, expectedErr
-	})
-	if err != nil {
-		t.Fatalf("unexpected error from Invoke: %v", err)
-	}
-
-	if len(results) != 2 {
-		t.Fatalf("expected 2 results from Invoke, got %d", len(results))
-	}
-
-	resultStr, ok := results[0].(string)
-	if !ok {
-		t.Fatalf("expected first result to be of type string, got %T", results[0])
-	}
-
-	resultErr, ok := results[1].(error)
-	if !ok {
-		t.Fatalf("expected second result to be of type error, got %T", results[1])
-	}
-
-	if resultStr != "service value" {
-		t.Fatalf("expected first result to be 'service value', got '%s'", resultStr)
-	}
-
-	if !errors.Is(resultErr, expectedErr) {
-		t.Fatalf("expected second result to be '%v', got '%v'", expectedErr, resultErr)
-	}
-}
-
-func TestDino_InvokeWithFunctionReturnNil(t *testing.T) {
-	t.Parallel()
-
-	type Service struct {
-		Value string
-	}
-
-	srv := &Service{
-		Value: "service value",
-	}
-
-	di := dino.New()
-
-	if err := di.Singleton(srv); err != nil {
-		t.Fatalf("unexpected error during singleton registration: %v", err)
-	}
-
-	results, err := di.Invoke(func(*Service) *string {
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("unexpected error from Invoke: %v", err)
-	}
-
-	if len(results) != 1 {
-		t.Fatalf("expected 1 result from Invoke, got %d", len(results))
-	}
-
-	result, ok := results[0].(*string)
-	if !ok {
-		t.Fatalf("expected result to be of type *string, got %T", results[0])
-	}
-
-	if result != nil {
-		t.Fatalf("expected result to be nil, got %v", result)
-	}
-}
-
-func TestDino_InvokeWithUnexportedDependency(t *testing.T) {
-	t.Parallel()
-
-	type privateType struct {
-		value string
-	}
-
-	type Consumer struct {
-		Dep *privateType
-	}
-
-	srv := &privateType{
-		value: "unexported dependency value",
-	}
-
-	di := dino.New()
-
-	if err := di.Singleton(srv); err != nil {
-		t.Fatalf("unexpected error during singleton registration: %v", err)
-	}
-
-	results, err := di.Invoke(func(c *Consumer) string {
-		if c.Dep == nil {
-			return "dependency is nil"
+	if err := di.Factory(func() (*service, error) {
+		calls++
+		if calls == 1 {
+			return nil, errors.New("first fail")
 		}
 
-		return c.Dep.value
-	})
-	if err != nil {
-		t.Fatalf("unexpected error from Invoke: %v", err)
+		return &service{Name: "retry"}, nil
+	}); err != nil {
+		t.Fatalf("failed to register factory: %v", err)
 	}
 
-	if len(results) != 1 {
-		t.Fatalf("expected 1 result from Invoke, got %d", len(results))
+	target := struct {
+		Svc *service
+	}{}
+
+	err := di.Satisfy(&target)
+	if err == nil {
+		t.Fatal("expected first satisfy to fail")
 	}
 
-	result, ok := results[0].(string)
-	if !ok {
-		t.Fatalf("expected result to be of type string, got %T", results[0])
+	if err := di.Satisfy(&target); err != nil {
+		t.Fatalf("failed to satisfy target after retry: %v", err)
 	}
 
-	if result != "unexported dependency value" {
-		t.Fatalf("expected result to be 'unexported dependency value', got '%s'", result)
-	}
-}
-
-func TestDino_InvokeWithUnregisteredDependency(t *testing.T) {
-	t.Parallel()
-
-	di := dino.New()
-
-	results, err := di.Invoke(func(s string) string {
-		return s
-	})
-	if err != nil {
-		t.Fatalf("unexpected error from Invoke: %v", err)
+	if calls != 2 {
+		t.Errorf("unexpected factory calls:\nGot:  %d\nWant: %d", calls, 2)
 	}
 
-	if len(results) != 1 {
-		t.Fatalf("expected 1 result from Invoke, got %d", len(results))
-	}
-
-	result, ok := results[0].(string)
-	if !ok {
-		t.Fatalf("expected result to be of type string, got %T", results[0])
-	}
-
-	if result != "" {
-		t.Fatalf("expected result to be empty string, got '%s'", result)
+	if target.Svc == nil || target.Svc.Name != "retry" {
+		t.Errorf("unexpected retry result: %#v", target.Svc)
 	}
 }
 
-func TestDino_InvokeWithNestedFunctionDependencies(t *testing.T) {
+// TestSatisfy_FactoryNilOutput tests that Satisfy fails when a factory returns
+// only nil values.
+func TestSatisfy_FactoryNilOutput(t *testing.T) {
 	t.Parallel()
 
-	type ServiceA struct {
-		Value string
+	type service struct{}
+
+	di := newDI(t)
+	if err := di.Factory(func() *service { return nil }); err != nil {
+		t.Fatalf("failed to register factory: %v", err)
 	}
 
-	type ServiceB struct {
-		A *ServiceA
-	}
+	target := struct {
+		Svc *service
+	}{}
 
-	srvA := &ServiceA{
-		Value: "nested service value",
-	}
-
-	di := dino.New()
-
-	if err := di.Singleton(srvA); err != nil {
-		t.Fatalf("unexpected error during singleton registration: %v", err)
-	}
-
-	results, err := di.Invoke(func(b *ServiceB) string {
-		if b.A == nil {
-			return "ServiceA is nil"
-		}
-
-		return b.A.Value
-	})
-	if err != nil {
-		t.Fatalf("unexpected error from Invoke: %v", err)
-	}
-
-	if len(results) != 1 {
-		t.Fatalf("expected 1 result from Invoke, got %d", len(results))
-	}
-
-	result, ok := results[0].(string)
-	if !ok {
-		t.Fatalf("expected result to be of type string, got %T", results[0])
-	}
-
-	if result != "nested service value" {
-		t.Fatalf("expected result to be 'nested service value', got '%s'", result)
-	}
+	err := di.Satisfy(&target)
+	assertErrorIs(t, err, dino.ErrFactoryOutputNotRegistered)
 }
 
-func TestDino_InvokeConcurrentAccess(t *testing.T) {
+// TestSatisfy_FactoryTypeMismatch tests that Satisfy fails when a factory does
+// not return the requested type.
+func TestSatisfy_FactoryTypeMismatch(t *testing.T) {
 	t.Parallel()
 
-	type Service struct {
-		Value string
+	type firstService struct{}
+
+	type secondService struct{}
+
+	di := newDI(t)
+	if err := di.Factory(func() (*firstService, *secondService) {
+		return nil, &secondService{}
+	}); err != nil {
+		t.Fatalf("failed to register factory: %v", err)
 	}
 
-	srv := &Service{
-		Value: "test",
+	target := struct {
+		Svc *firstService
+	}{}
+
+	err := di.Satisfy(&target)
+	assertErrorIs(t, err, dino.ErrFactoryOutputNotEqualType)
+}
+
+// TestFactory_ConflictsWithProvidedOutput tests that Factory rejects a function
+// whose output type is already provided.
+func TestFactory_ConflictsWithProvidedOutput(t *testing.T) {
+	t.Parallel()
+
+	type firstService struct{}
+
+	type secondService struct{}
+
+	di := newDI(t)
+	if err := di.Provide(&secondService{}); err != nil {
+		t.Fatalf("failed to provide service: %v", err)
 	}
 
-	di := dino.New()
+	err := di.Factory(func() (*firstService, *secondService) {
+		return &firstService{}, &secondService{}
+	})
+	assertErrorIs(t, err, dino.ErrRegistryKeyExists)
+}
 
-	if err := di.Singleton(srv); err != nil {
-		t.Fatalf("unexpected error during singleton registration: %v", err)
+// TestSatisfy_ResolveRegisterError tests that Satisfy returns a providers
+// Register error that happens while resolving a factory.
+func TestSatisfy_ResolveRegisterError(t *testing.T) {
+	t.Parallel()
+
+	providers := newStubRegistry()
+	providers.registerErr = errRegisterFailed
+
+	di := newDIWithRegistries(t, providers, nil)
+	if err := di.Factory(func() *optionService {
+		return &optionService{Name: "register-error"}
+	}); err != nil {
+		t.Fatalf("failed to register factory: %v", err)
 	}
 
-	resultsList := make([][]any, 100)
-	wg := sync.WaitGroup{}
+	target := struct {
+		Svc *optionService
+	}{}
 
-	for idx := range 100 {
-		wg.Go(func() {
-			results, err := di.Invoke(func(s *Service) string {
-				return fmt.Sprintf("%s_%d", s.Value, idx)
-			})
-			if err != nil {
-				t.Fatalf("unexpected error from Invoke: %v", err)
-			}
+	err := di.Satisfy(&target)
+	assertErrorIs(t, err, errRegisterFailed)
+}
 
-			resultsList[idx] = results
+// TestSatisfy_Cycle tests that Satisfy detects a factory dependency cycle.
+func TestSatisfy_Cycle(t *testing.T) {
+	t.Parallel()
+
+	type firstService struct{}
+
+	type secondService struct{}
+
+	di := newDI(t)
+
+	if err := di.Factory(func(*secondService) *firstService {
+		return &firstService{}
+	}); err != nil {
+		t.Fatalf("failed to register first factory: %v", err)
+	}
+
+	if err := di.Factory(func(*firstService) *secondService {
+		return &secondService{}
+	}); err != nil {
+		t.Fatalf("failed to register second factory: %v", err)
+	}
+
+	target := struct {
+		Svc *firstService
+	}{}
+
+	err := di.Satisfy(&target)
+	assertErrorIs(t, err, dino.ErrKeyLocked)
+}
+
+// TestSatisfy_Locked tests that concurrent Satisfy calls return ErrSatisfyLocked.
+func TestSatisfy_Locked(t *testing.T) {
+	t.Parallel()
+
+	di := newDI(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+
+	go func() {
+		defer wg.Done()
+
+		_ = di.Satisfy(func() {
+			close(started)
+			<-release
 		})
-	}
+	}()
 
+	<-started
+
+	err := di.Satisfy(func() {})
+
+	close(release)
 	wg.Wait()
 
-	for idx, results := range resultsList {
-		if len(results) != 1 {
-			t.Fatalf("expected 1 result from Invoke in goroutine %d, got %d", idx, len(results))
-		}
+	assertErrorIs(t, err, dino.ErrSatisfyLocked)
+}
 
-		result, ok := results[0].(string)
-		if !ok {
-			t.Fatalf(
-				"expected result to be of type string in goroutine %d, got %T",
-				idx,
-				results[0],
-			)
-		}
+// TestSatisfy_FactoryNestedSatisfyLocked tests that a factory that calls
+// Satisfy receives ErrSatisfyLocked.
+func TestSatisfy_FactoryNestedSatisfyLocked(t *testing.T) {
+	t.Parallel()
 
-		if result != fmt.Sprintf("test_%d", idx) {
-			t.Fatalf("expected result to be 'test_%d' in goroutine %d, got '%s'", idx, idx, result)
-		}
+	type service struct {
+		Name string
 	}
+
+	di := newDI(t)
+
+	var nestedErr error
+
+	if err := di.Factory(func() *service {
+		inner := struct {
+			Svc *service
+		}{}
+		nestedErr = di.Satisfy(&inner)
+
+		return &service{Name: "outer"}
+	}); err != nil {
+		t.Fatalf("failed to register factory: %v", err)
+	}
+
+	target := struct {
+		Svc *service
+	}{}
+
+	if err := di.Satisfy(&target); err != nil {
+		t.Fatalf("failed to satisfy target: %v", err)
+	}
+
+	assertErrorIs(t, nestedErr, dino.ErrSatisfyLocked)
+
+	if target.Svc == nil || target.Svc.Name != "outer" {
+		t.Errorf("unexpected factory result: %#v", target.Svc)
+	}
+}
+
+// TestSatisfy_ProviderNotReflectValue tests that Satisfy fails when a stored
+// provider is not a reflect.Value.
+func TestSatisfy_ProviderNotReflectValue(t *testing.T) {
+	t.Parallel()
+
+	providers := newStubRegistry()
+	providers.forceFind = true
+	providers.findOK = true
+	providers.findValue = "not-a-value"
+
+	target := struct {
+		Svc *optionService
+	}{}
+
+	err := newDIWithRegistries(t, providers, nil).Satisfy(&target)
+	assertErrorIs(t, err, dino.ErrValueNotReflectValue)
+}
+
+// TestSatisfy_FactoryNotReflectValue tests that Satisfy fails when a stored
+// factory is not a reflect.Value.
+func TestSatisfy_FactoryNotReflectValue(t *testing.T) {
+	t.Parallel()
+
+	factories := newStubRegistry()
+	factories.forceFind = true
+	factories.findOK = true
+	factories.findValue = "not-a-factory"
+
+	target := struct {
+		Svc *optionService
+	}{}
+
+	err := newDIWithRegistries(t, nil, factories).Satisfy(&target)
+	assertErrorIs(t, err, dino.ErrFactoryNotReflectValue)
+}
+
+// TestSatisfy_FactoryNotFunction tests that Satisfy fails when a stored factory
+// value is not a function.
+func TestSatisfy_FactoryNotFunction(t *testing.T) {
+	t.Parallel()
+
+	factories := newStubRegistry()
+	factories.forceFind = true
+	factories.findOK = true
+	factories.findValue = reflect.ValueOf(42)
+
+	target := struct {
+		Svc *optionService
+	}{}
+
+	err := newDIWithRegistries(t, nil, factories).Satisfy(&target)
+	assertErrorIs(t, err, dino.ErrResolveExpected)
+}
+
+// TestSatisfy_ProviderNotFoundAfterResolve tests that Satisfy fails when resolve
+// succeeds but the provider is still missing.
+func TestSatisfy_ProviderNotFoundAfterResolve(t *testing.T) {
+	t.Parallel()
+
+	providers := newStubRegistry()
+	providers.forceFind = true
+	providers.findOK = false
+
+	di := newDIWithRegistries(t, providers, nil)
+	if err := di.Factory(func() *optionService {
+		return &optionService{Name: "resolved"}
+	}); err != nil {
+		t.Fatalf("failed to register factory: %v", err)
+	}
+
+	target := struct {
+		Svc *optionService
+	}{}
+
+	err := di.Satisfy(&target)
+	assertErrorIs(t, err, dino.ErrProviderNotFound)
+}
+
+// TestSatisfy_FactoryOnlyNilError tests that resolve fails when a stored factory
+// returns only a nil error.
+func TestSatisfy_FactoryOnlyNilError(t *testing.T) {
+	t.Parallel()
+
+	factories := newStubRegistry()
+	key := dino.NewRegistryKey(reflect.TypeOf((*optionService)(nil)), "")
+
+	if err := factories.Register(key, reflect.ValueOf(func() error {
+		return nil
+	})); err != nil {
+		t.Fatalf("failed to seed factory registry: %v", err)
+	}
+
+	target := struct {
+		Svc *optionService
+	}{}
+
+	err := newDIWithRegistries(t, nil, factories).Satisfy(&target)
+	assertErrorIs(t, err, dino.ErrFactoryOutputNotFound)
 }

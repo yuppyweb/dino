@@ -1,19 +1,45 @@
 # 🦕 Dino
 
-A lightweight and simple dependency injection container for Go. Dino provides a clean API for managing dependencies with support for factories, singletons, tagged dependencies, and automatic injection using struct tags.
+[![Go Version](https://img.shields.io/github/go-mod/go-version/yuppyweb/dino)](https://github.com/yuppyweb/dino)
+[![License: MIT](https://img.shields.io/badge/License-MIT-violet.svg)](https://opensource.org/licenses/MIT)
+
+**Dino** is a small dependency injection container for Go. Register ready values with `Provide`, lazy constructors with `Factory`, and fill a struct or call a function with `Satisfy`.
 
 ## ✨ Features
 
-- 🎯 **Simple API**: Easy-to-use methods for registering and resolving dependencies
-- 🏭 **Factory Functions**: Register factory functions that create dependencies on demand
-- ♻️ **Singletons**: Register singleton instances that are created once and reused
-- 🏷️ **Tagged Dependencies**: Support for multiple implementations of the same type using tags
-- 🔗 **Automatic Injection**: Inject dependencies into structs using the `inject` tag
-- 🪆 **Nested Injection**: Automatically resolves nested struct dependencies
-- ⚠️ **Error Handling**: Propagates errors from factory functions with context
-- 🔒 **Type-Safe**: Leverages Go's type system for compile-time safety
-- 🔄 **Circular Dependency Detection**: Catches circular dependencies before they cause issues
-- ⚡ **Thread-Safe**: Safe concurrent access to the container
+✅ **Small DI Interface** — `Provide`, `Factory`, and `Satisfy` cover registration and resolution  
+✅ **Ready Values** — `Provide` stores an instance under its concrete type  
+✅ **Lazy Factories** — `Factory` runs on first resolve and caches the result  
+✅ **Multiple Factory Outputs** — One function can register several distinct types  
+✅ **Tagged Dependencies** — The same type can be registered under different tags  
+✅ **Struct Injection** — `Satisfy` fills exported zero fields of a pointer to struct  
+✅ **Function Invocation** — `Satisfy` resolves arguments and calls a function  
+✅ **Factory Errors** — A non-nil error from a factory is returned to the caller  
+✅ **Cycle Detection** — A factory dependency cycle fails with `ErrKeyLocked`  
+✅ **Exclusive Satisfy** — A concurrent `Satisfy` returns `ErrSatisfyLocked`
+
+## 🎯 Core Idea
+
+Application code registers dependencies on a `DI` container. `Satisfy` looks up each required value by exact type and tag. A missing provider is resolved from a factory when one is registered for that key.
+
+```
+┌─ Your Application
+│
+├─ dino.DI
+│  • Provide  — store a ready value
+│  • Factory  — register a constructor
+│  • Satisfy  — inject a struct or call a function
+│
+├─ Lookup key: exact type + tag
+│  • default tag is empty
+│  • inject:"primary" selects a tagged value
+│  • inject:"-" skips the field
+│
+└─ Resolve order:
+   • provided value
+   • otherwise factory for that key
+   • factory result is cached as a provider
+```
 
 ## 📦 Installation
 
@@ -28,6 +54,8 @@ package main
 
 import (
     "fmt"
+    "log"
+
     "github.com/yuppyweb/dino"
 )
 
@@ -40,189 +68,283 @@ type UserService struct {
 }
 
 func main() {
-    // Create a new container
-    di := dino.New()
-    
-    // Register a factory
-    di.Factory(func() *Database {
+    di, err := dino.New()
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    if err := di.Factory(func() *Database {
         return &Database{
             ConnectionString: "localhost:5432",
         }
-    })
-    
-    // Create and inject dependencies
-    service := &UserService{}
-    if err := di.Inject(service); err != nil {
-        panic(err)
+    }); err != nil {
+        log.Fatal(err)
     }
-    
+
+    service := &UserService{}
+    if err := di.Satisfy(service); err != nil {
+        log.Fatal(err)
+    }
+
     fmt.Println(service.DB.ConnectionString) // Output: localhost:5432
 }
 ```
 
-## 📚 Usage
+## 📖 Core Components
 
-### Registering Dependencies 📝
-
-#### Singleton - Register Once, Use Many Times 📌
-
-Register an object instance that will be reused throughout the application:
+### DI Interface 📋
 
 ```go
-di := dino.New()
+type DI interface {
+    Provide(val any, tags ...string) error
+    Factory(fn any, tags ...string) error
+    Satisfy(target any, tags ...string) error
+}
+```
 
-// Register a singleton instance
+`New` returns a `DI`. The concrete container type is not exported. Without options, `New` creates in-memory registries for providers and factories.
+
+Lookup uses the exact `reflect.Type` of the stored value and a tag. The default tag is empty. Types are matched by equality: a `*ConsoleLogger` fills a field of type `*ConsoleLogger`. A field of type `Logger` needs a provider or factory whose type is `Logger`.
+
+### Provide 📌
+
+`Provide` stores a ready value. The key type is the concrete dynamic type of `val`. Passing a `Logger` variable that holds `*ConsoleLogger` registers `*ConsoleLogger`.
+
+A nil value, including a typed nil pointer, returns `ErrProvideValueNil`. The reserved tag `"-"` returns `ErrInjectSkipTag`. Repeated tags return `ErrDuplicateTag`. Registering a type and tag that already exist as a provider or factory returns `ErrRegistryKeyExists`.
+
+Several tags register the same value under each tag. Tags are stored as given: `" primary"` and `"primary"` are different keys.
+
+```go
 config := &Config{DatabaseURL: "localhost:5432"}
-di.Singleton(config)
+if err := di.Provide(config); err != nil {
+    log.Fatal(err)
+}
 
-// Register another singleton
 logger := &Logger{}
-di.Singleton(logger)
+if err := di.Provide(logger, "app", "audit"); err != nil {
+    log.Fatal(err)
+}
+```
 
-// Singleton with factory function (Factory pattern)
-di.Factory(func(cfg *Config) *Database {
-    return &Database{URL: cfg.DatabaseURL}
+### Factory 🏭
+
+`Factory` registers a constructor. The value must be a non-nil function. At least one output must have a type other than the `error` interface. Two remaining outputs of the same type return `ErrEqualTypes`. An output whose type is exactly `error` is ignored during registration.
+
+A concrete type that implements `error`, such as a struct with an `Error` method, is a regular output. It is registered as a provider type. `Satisfy` treats that value as a dependency, even when the value is a non-nil error.
+
+The factory is not called at registration. The first `Satisfy` that needs one of its output types resolves the factory arguments, calls the function, and stores each non-nil, non-error result as a provider. Later lookups reuse that cached value.
+
+Factory arguments are resolved with the same tag as the requested key. If the factory is registered under several tags, resolving one tag caches the result only under that tag. A later lookup of another tag calls the factory again and stores a separate instance.
+
+A non-nil `error` returned by the factory is returned from `Satisfy`. A typed nil stored in an `error` result, such as `var err *MyError; return db, err`, is also treated as a non-nil error. Return a nil `error` interface: `return db, nil`. If the factory fails, the result is not cached; a later `Satisfy` calls the factory again.
+
+If every output is nil, `Satisfy` returns `ErrFactoryOutputNotRegistered`. If the requested type is missing from the non-nil outputs, `Satisfy` returns `ErrFactoryOutputNotEqualType`.
+
+A factory may call `Provide` or `Factory` on the same container. A factory that calls `Satisfy` receives `ErrSatisfyLocked`, because `Satisfy` is already running.
+
+```go
+if err := di.Provide(&Config{Port: 8080}); err != nil {
+    log.Fatal(err)
+}
+
+if err := di.Factory(func(cfg *Config) *Server {
+    return &Server{Port: cfg.Port}
+}); err != nil {
+    log.Fatal(err)
+}
+
+if err := di.Factory(func() (*Database, *Cache, error) {
+    return &Database{}, &Cache{}, nil
+}); err != nil {
+    log.Fatal(err)
+}
+```
+
+To inject an interface, register a factory whose declared return type is that interface:
+
+```go
+if err := di.Factory(func() Logger {
+    return &ConsoleLogger{}
+}); err != nil {
+    log.Fatal(err)
+}
+```
+
+### Satisfy 💉
+
+`Satisfy` accepts a pointer to struct or a function. Any other target returns `ErrSatisfyExpected`. A nil target, including a typed nil pointer, returns `ErrTargetNil`. At most one tag is allowed; more than one returns `ErrSatisfyMaxOneTag`. The reserved tag `"-"` returns `ErrInjectSkipTag`.
+
+Only one `Satisfy` may run at a time on the same container. A concurrent call returns `ErrSatisfyLocked`. Build the graph with `Satisfy` during startup, then use the constructed values.
+
+#### Struct Injection
+
+`Satisfy` walks exported fields of the pointed-to struct:
+
+- unexported fields are left unchanged
+- non-zero fields are left unchanged
+- `inject:"-"` skips the field
+- a non-empty `inject` tag selects that tag
+- an empty `inject` tag uses the tag passed to `Satisfy`
+
+Each remaining field is resolved by the field's exact type. Nested structs are not filled recursively: a field of type `*Service` looks up `*Service` in the container. An embedded struct is a field of the embedded type: `Satisfy` looks up that type and leaves the inner fields unchanged unless the embedded value itself is provided.
+
+Every exported zero field is resolved, including `int`, `string`, and other primitives. Provide those values, set the fields before `Satisfy`, or mark them with `inject:"-"`.
+
+Fields are assigned only after every lookup succeeds. If a later field fails, earlier fields stay unchanged.
+
+```go
+type App struct {
+    DB      *Database
+    Cache   *Cache
+    Primary *Database `inject:"primary"`
+    Replica *Database `inject:"replica"`
+    Port    int       `inject:"-"`
+}
+
+app := &App{Port: 8080}
+if err := di.Satisfy(app); err != nil {
+    log.Fatal(err)
+}
+```
+
+A tag passed to `Satisfy` is the fallback for fields without an `inject` tag:
+
+```go
+type Worker struct {
+    Primary *Database `inject:"primary"`
+    Session *Database
+}
+
+if err := di.Satisfy(&Worker{}, "session"); err != nil {
+    log.Fatal(err)
+}
+```
+
+#### Function Invocation
+
+When the target is a function, `Satisfy` resolves each argument by exact type and the `Satisfy` tag, then calls the function. A variadic function receives a provided slice of the element type.
+
+If the function returns a non-nil `error`, `Satisfy` returns that error. A typed nil stored in an `error` result is also returned. Other return values are ignored. Only a result whose type is exactly `error` is inspected.
+
+```go
+if err := di.Provide([]int{1, 2, 3}); err != nil {
+    log.Fatal(err)
+}
+
+err := di.Satisfy(func(cfg *Config, values ...int) error {
+    fmt.Println(cfg.Port, values)
+    return nil
 })
 ```
 
-#### Factory - Create New Instances on Demand 🏭
+## 🏷️ Tagged Dependencies
 
-Factory caches the result after the first execution, so it's suitable for dependencies that need to be initialized once:
-
-```go
-di := dino.New()
-
-// Factory caches the result after injection
-di.Factory(func() *ConnectionPool {
-    return &ConnectionPool{MaxConnections: 10}
-})
-```
-
-#### Tagged Dependencies - Multiple Implementations 🏷️
-
-Use tags to register multiple implementations of the same type:
+Use tags to register several values of the same type. Tags are compared as exact strings, including spaces.
 
 ```go
-di := dino.New()
-
-// Register different database connections
-di.Factory(func() *Database {
+if err := di.Factory(func() *Database {
     return &Database{ConnectionString: "primary:5432"}
-}, "primary")
+}, "primary"); err != nil {
+    log.Fatal(err)
+}
 
-di.Factory(func() *Database {
+if err := di.Factory(func() *Database {
     return &Database{ConnectionString: "replica:5432"}
-}, "replica")
+}, "replica"); err != nil {
+    log.Fatal(err)
+}
 
-// Inject with tags
 type App struct {
     PrimaryDB *Database `inject:"primary"`
     ReplicaDB *Database `inject:"replica"`
 }
-
-app := &App{}
-di.Inject(app)
 ```
 
-### Injecting Dependencies 💉
+## ⚙️ Options
 
-Use the `inject` struct tag to mark fields for automatic injection:
+`WithProvidersRegistry` and `WithFactoriesRegistry` replace the default registries. A nil registry returns `ErrProvidersRegistryNil` or `ErrFactoriesRegistryNil`. A nil option returns `ErrOptionNil`.
+
+`Option` is a function on the unexported container type. Application code uses the options provided by this package.
 
 ```go
-type App struct {
-    DB      *Database    
-    Cache   *Cache       
-    Primary *Database    `inject:"primary"`
-    Replica *Database    `inject:"replica"`
-}
+providers := dino.NewRegistry()
+factories := dino.NewRegistry()
 
-app := &App{}
-if err := di.Inject(app); err != nil {
-    panic(err)
-}
+di, err := dino.New(
+    dino.WithProvidersRegistry(providers),
+    dino.WithFactoriesRegistry(factories),
+)
 ```
 
-### Dependency Resolution 🔗
+Custom registries must store `reflect.Value` entries under `RegistryKey` keys, matching the default container. `Register` must reject a duplicate key. `Find` must be safe to call while `Satisfy` is running.
 
-Dino automatically resolves dependencies for factory functions:
+## ⚠️ Errors and Cycles
+
+Registration and resolution wrap sentinel errors. Check them with `errors.Is`.
+
+A factory that needs its own output, directly or through other factories, fails with `ErrKeyLocked`. `Satisfy` then reports a cycle.
 
 ```go
-di := dino.New()
+if err := di.Factory(func(svc *ServiceA) *ServiceB {
+    return &ServiceB{SvcA: svc}
+}); err != nil {
+    log.Fatal(err)
+}
 
-// Register dependencies as instances
-config := &Config{Port: 8080}
-di.Singleton(config)
+if err := di.Factory(func(svc *ServiceB) *ServiceA {
+    return &ServiceA{SvcB: svc}
+}); err != nil {
+    log.Fatal(err)
+}
 
-db := &Database{}
-di.Singleton(db)
+target := struct {
+    Svc *ServiceA
+}{}
 
-// Factory with automatic dependency resolution
-di.Factory(func(cfg *Config, db *Database) *Server {
-    return &Server{
-        Port: cfg.Port,
-        DB:   db,
+err := di.Satisfy(&target)
+// errors.Is(err, dino.ErrKeyLocked)
+```
+
+When a factory returns an `error`, `Satisfy` preserves it. The same rule applies to a typed nil `error` and to an `error` returned by a function passed to `Satisfy`.
+
+```go
+func NewDatabase(cfg *Config) (*Database, error) {
+    if cfg == nil {
+        return nil, fmt.Errorf("config required")
     }
-})
+
+    return &Database{URL: cfg.DatabaseURL}, nil
+}
+
+if err := di.Factory(NewDatabase); err != nil {
+    log.Fatal(err)
+}
+
+svc := &Service{}
+if err := di.Satisfy(svc); err != nil {
+    // err wraps the factory error
+    log.Fatal(err)
+}
 ```
 
-### Nested Structs 🪆
+## 📌 Behavior Notes
 
-Dino automatically injects dependencies into nested structs:
+These rules are part of the container contract:
 
-```go
-type Repository struct {
-    DB *Database
-}
+- Lookup uses exact type equality and an exact tag string.
+- Only the `error` interface is treated as an error result. A concrete error type is a regular value.
+- A typed nil stored in an `error` result is returned from `Satisfy`.
+- One `Satisfy` runs at a time. A nested or concurrent `Satisfy` returns `ErrSatisfyLocked`.
+- A factory registered under several tags runs once per tag and caches a separate instance for each tag.
+- Embedded and nested structs are resolved as whole field types.
+- Every exported zero field is resolved, including primitives, unless the field is non-zero or tagged `inject:"-"`.
+- Package `github.com/yuppyweb/dino/helper` holds the reflect helpers used by the container.
 
-type Service struct {
-    Repo *Repository // Nested struct
-}
+## 📝 Examples
 
-type Handler struct {
-    Svc *Service // Deeply nested
-}
+### Service Graph with Factories 🏗️
 
-di := dino.New()
-
-// Register database instance
-db := &Database{}
-di.Singleton(db)
-
-// Register services
-di.Singleton(&Repository{})
-di.Singleton(&Service{})
-
-handler := &Handler{}
-di.Inject(handler)
-// handler.Svc.Repo.DB is now injected
-```
-
-### Function Invocation 🎯
-
-Automatically resolve and invoke functions with their dependencies:
-
-```go
-di := dino.New()
-
-di.Factory(func() *Config {
-    return &Config{Port: 8080}
-})
-
-// Invoke a function with automatic dependency resolution
-results, err := di.Invoke(func(cfg *Config) string {
-    return fmt.Sprintf("Server running on port %d", cfg.Port)
-})
-
-if err != nil {
-    panic(err)
-}
-
-fmt.Println(results[0]) // Output: Server running on port 8080
-```
-
-## 📖 Complete Example
-
-Here's a real-world example with multiple services:
+Factories wire the graph. `Satisfy` on the top-level value resolves the chain.
 
 ```go
 package main
@@ -230,13 +352,12 @@ package main
 import (
     "fmt"
     "log"
+
     "github.com/yuppyweb/dino"
 )
 
-// Models
 type Config struct {
     DatabaseURL string
-    Port        int
 }
 
 type Database struct {
@@ -246,7 +367,7 @@ type Database struct {
 type Logger struct{}
 
 func (l *Logger) Info(msg string) {
-    log.Println("[INFO]", msg)
+    fmt.Println("[INFO]", msg)
 }
 
 type UserRepository struct {
@@ -276,292 +397,93 @@ type Handler struct {
 
 func (h *Handler) HandleRequest(userID string) {
     h.Logger.Info("Handling request for user: " + userID)
-    result := h.Service.FetchUser(userID)
-    fmt.Println(result)
+    fmt.Println(h.Service.FetchUser(userID))
 }
 
 func main() {
-    // Create container
-    di := dino.New()
-    
-    // Register dependencies
-    config := &Config{
+    di, err := dino.New()
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    if err := di.Provide(&Config{
         DatabaseURL: "postgres://localhost:5432/mydb",
-        Port:        8080,
-    }
-    if err := di.Singleton(config); err != nil {
+    }); err != nil {
         log.Fatal(err)
     }
-    
-    database := &Database{URL: config.DatabaseURL}
-    if err := di.Singleton(database); err != nil {
+
+    if err := di.Provide(&Logger{}); err != nil {
         log.Fatal(err)
     }
-    
-    logger := &Logger{}
-    if err := di.Singleton(logger); err != nil {
+
+    if err := di.Factory(func(cfg *Config) *Database {
+        return &Database{URL: cfg.DatabaseURL}
+    }); err != nil {
         log.Fatal(err)
     }
-    
-    userRepo := &UserRepository{}
-    if err := di.Singleton(userRepo); err != nil {
+
+    if err := di.Factory(func(db *Database, logger *Logger) *UserRepository {
+        return &UserRepository{DB: db, Logger: logger}
+    }); err != nil {
         log.Fatal(err)
     }
-    
-    userService := &UserService{}
-    if err := di.Singleton(userService); err != nil {
+
+    if err := di.Factory(func(repo *UserRepository, logger *Logger) *UserService {
+        return &UserService{Repo: repo, Logger: logger}
+    }); err != nil {
         log.Fatal(err)
     }
-    
-    // Create and inject handler
+
     handler := &Handler{}
-    if err := di.Inject(handler); err != nil {
+    if err := di.Satisfy(handler); err != nil {
         log.Fatal(err)
     }
-    
-    // Use the handler
+
     handler.HandleRequest("user-123")
 }
 ```
 
-## 🔍 API Reference
+### Interface Factory 🔌
 
-### `New() *Dino`
-
-Creates a new dependency injection container.
-
-```go
-di := dino.New()
-```
-
-### `Singleton(val any, tags ...string) error`
-
-Registers an object instance as a singleton dependency. The instance will be reused throughout the application.
-
-**Parameters:**
-- `val`: An object instance to register
-- `tags`: Optional tags to identify this dependency
-
-**Returns:**
-- `error`: An error if the provided argument is invalid
-
-**Example:**
-```go
-config := &Config{DatabaseURL: "localhost"}
-di.Singleton(config, "mysql")
-
-logger := &Logger{}
-di.Singleton(logger)
-```
-
-### `Factory(fn any, tags ...string) error`
-
-Registers a factory function with optional tags. Allows multiple implementations of the same type.
-
-**Parameters:**
-- `fn`: A factory function
-- `tags`: Optional tags to identify this factory
-
-**Returns:**
-- `error`: An error if the provided argument is not a function
-
-**Example:**
-```go
-di.Factory(func() *Database {
-    return &Database{conn: "read-replica"}
-}, "read")
-
-di.Factory(func() *Database {
-    return &Database{conn: "primary"}
-}, "write")
-```
-
-### `Inject(target any) error`
-
-Injects dependencies into the target struct. Scans all fields and resolves their dependencies.
-
-**Parameters:**
-- `target`: A pointer to a struct
-
-**Returns:**
-- `error`: An error if dependency resolution fails or if a factory returns an error
-
-**Example:**
-```go
-type Service struct {
-    DB *Database
-}
-
-svc := &Service{}
-if err := di.Inject(svc); err != nil {
-    log.Fatal(err)
-}
-```
-
-### `Invoke(fn any) ([]any, error)`
-
-Automatically resolves and invokes a function with its dependencies.
-
-**Parameters:**
-- `fn`: A function to invoke
-
-**Returns:**
-- `[]any`: Slice containing the function's return values
-- `error`: An error if dependency resolution fails
-
-**Example:**
-```go
-results, err := di.Invoke(func(db *Database) string {
-    return "Connected to " + db.URL
-})
-```
-
-### `WithRegistry(registry Registry) *Dino`
-
-Sets a custom registry implementation (advanced usage).
-
-**Parameters:**
-- `registry`: Custom Registry implementation
-
-**Returns:**
-- `*Dino`: The container instance for chaining
-
-## ⚠️ Error Handling from Factories
-
-When a factory function returns an error, that error is immediately returned by the Resolve method. This ensures:
-
-1. **Fail-Fast**: Errors are caught immediately, not silently ignored
-2. **Consistency**: No partial initialization (all-or-nothing semantics)
-3. **Transparency**: Original error is preserved and wrapped with context
-
-**Example:**
-```go
-func NewDatabase(cfg *Config) (*Database, error) {
-    if cfg == nil {
-        return nil, fmt.Errorf("config required")
-    }
-    return &Database{...}, nil
-}
-
-di.Factory(NewDatabase)
-
-// If NewDatabase returns an error, Inject will propagate it:
-svc := &Service{}
-if err := di.Inject(svc); err != nil {
-    // err will contain the factory's error with context
-    log.Fatal(err)
-}
-```
-
-## 🔄 Circular Dependency Detection
-
-Dino detects and prevents circular dependencies:
-
-```go
-// This will be caught and return an error
-di.Factory(func(svc *ServiceA) *ServiceB {
-    return &ServiceB{SvcA: svc}
-})
-
-di.Factory(func(svc *ServiceB) *ServiceA {
-    return &ServiceA{SvcB: svc}
-})
-
-// Error: circular dependency detected
-```
-
-## 💡 Best Practices
-
-1. **Use Factory for initialization**: Use `Factory()` to register functions that initialize and return instances
-2. **Use Singleton for instances**: Use `Singleton()` to register already created object instances
-3. **Handle errors**: Always check and handle errors from `Inject()`
-4. **Tag strategically**: Use tags for multiple implementations of the same interface
-5. **Keep it simple**: Don't over-complicate your dependency graph
-6. **Export fields**: Only exported struct fields can be injected
-7. **Avoid circular dependencies**: Design your dependency graph as a DAG (Directed Acyclic Graph)
-8. **Use interfaces**: Define dependencies as interfaces for better testability
-
-**Example with Factory and Interface:**
 ```go
 type Logger interface {
     Info(msg string)
-    Error(msg string)
 }
 
 type ConsoleLogger struct{}
 
 func (cl *ConsoleLogger) Info(msg string) {
-    log.Println("[INFO]", msg)
-}
-
-func (cl *ConsoleLogger) Error(msg string) {
-    log.Println("[ERROR]", msg)
+    fmt.Println("[INFO]", msg)
 }
 
 type Service struct {
     Logger Logger
 }
 
-di := dino.New()
-
-// Register logger factory
-di.Factory(func() Logger {
+if err := di.Factory(func() Logger {
     return &ConsoleLogger{}
-})
+}); err != nil {
+    log.Fatal(err)
+}
 
-// Register service factory
-di.Factory(func(logger Logger) *Service {
+if err := di.Factory(func(logger Logger) *Service {
     return &Service{Logger: logger}
-})
+}); err != nil {
+    log.Fatal(err)
+}
+
+svc := struct {
+    Svc *Service
+}{}
+if err := di.Satisfy(&svc); err != nil {
+    log.Fatal(err)
+}
 ```
-
-## 🔗 Examples
-
-Comprehensive examples are available in separate directories within the [examples directory](./examples/). Each example is a standalone Go module that can be run independently.
-
-1. **01_basic_usage** - Basic DI setup
-   - Simple dependency registration and injection
-   - `go run ./examples/01_basic_usage`
-
-2. **02_multiple_dependencies** - Multiple services and dependency chains
-   - Chaining multiple dependencies together
-   - `go run ./examples/02_multiple_dependencies`
-
-3. **03_tagged_dependencies** - Using tags for multiple implementations
-   - Registering multiple instances of the same type with different tags
-   - `go run ./examples/03_tagged_dependencies`
-
-4. **04_dependency_chain** - Complex dependency resolution
-   - Deep dependency chains with factory functions
-   - `go run ./examples/04_dependency_chain`
-
-5. **05_factory_vs_singleton** - Factory vs Singleton patterns
-   - Understanding the difference between Factory and Singleton
-   - Verifying caching behavior
-   - `go run ./examples/05_factory_vs_singleton`
-
-6. **06_invoke_pattern** - Function invocation with automatic dependency resolution
-   - Using `Invoke()` to automatically inject dependencies into functions
-   - `go run ./examples/06_invoke_pattern`
-
-7. **07_real_world_app** - Real-world application example
-   - Complete web API structure with repositories, services, and handlers
-   - `go run ./examples/07_real_world_app`
-
-8. **08_lifecycle_management** - Managing component lifecycle
-   - Resource initialization and shutdown patterns
-   - `go run ./examples/08_lifecycle_management`
-
-9. **09_interface_composition** - Using interfaces for loose coupling
-   - Interface-based dependency injection for better testability
-   - `go run ./examples/09_interface_composition`
 
 ## 🤝 Contributing
 
-Contributions are welcome! Please feel free to submit a Pull Request.
+Contributions are welcome. Please open a pull request.
 
 ## 📄 License
 
 This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
-
-For more information about the MIT License, visit [opensource.org/licenses/MIT](https://opensource.org/licenses/MIT).-\

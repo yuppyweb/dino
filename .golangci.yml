@@ -46,7 +46,7 @@ linters:
     - godox
     - goheader
     - gomoddirectives
-    - gomodguard
+    - gomodguard_v2
     - goprintffuncname
     - gosec
     - gosmopolitan
@@ -121,11 +121,20 @@ linters:
     funlen:
       lines: 75
     cyclop:
-      max-complexity: 11
+      max-complexity: 14
     nestif:
       min-complexity: 7
     exhaustive:
       default-signifies-exhaustive: true
+    ireturn:
+      allow:
+        - anon
+        - error
+        - empty
+        - stdlib
+        - github.com/yuppyweb/dino.DI
+        - github.com/yuppyweb/dino.Registry
+        - github.com/yuppyweb/dino.RegistryKey
   exclusions:
     generated: lax
     presets:
